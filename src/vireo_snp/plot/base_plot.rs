@@ -278,8 +278,15 @@ fn save_heat_matrix(
 }
 
 /// Returns the portable default output format for genotype-distance plots.
+#[cfg(not(feature = "plotting-pdf"))]
 fn gt_distance_format() -> &'static str {
     "svg"
+}
+
+/// Returns the PDF output format when PDF plotting support is explicitly enabled.
+#[cfg(feature = "plotting-pdf")]
+fn gt_distance_format() -> &'static str {
+    "pdf"
 }
 
 /// Plot a heatmap of a distance matrix.
