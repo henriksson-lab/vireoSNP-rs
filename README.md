@@ -114,6 +114,23 @@ fn main() -> Result<()> {
 
 Use `vireo_wrap` directly when AD/DP matrices are already in memory. Use `fit(...)` or the CLI when reading cellSNP or vartrix output and writing the usual Vireo output files.
 
+### Plotting
+
+Default builds write vireo plot artifacts as SVG files. SVG plotting is intended
+to be portable across Linux, macOS, and Windows without native graphics
+libraries.
+
+PDF plotting is available behind the optional `plotting-pdf` feature:
+
+```sh
+cargo build --features plotting-pdf
+```
+
+Enabling `plotting-pdf` pulls in Cairo-based dependencies and may require native
+system packages such as `pkg-config`, Cairo development headers, and font
+configuration libraries. This feature is therefore less portable, especially in
+CI and on Windows.
+
 The same high-level API is available as a runnable example:
 
 ```sh

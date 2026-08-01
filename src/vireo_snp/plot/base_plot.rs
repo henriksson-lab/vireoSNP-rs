@@ -181,10 +181,6 @@ fn save_heat_matrix(
         .unwrap_or("svg")
         .to_ascii_lowercase();
     match extension.as_str() {
-        "png" => {
-            let root = BitMapBackend::new(path, size).into_drawing_area();
-            draw_heat_matrix(root, x, yticks, xticks, title, cmap, alpha, display_value).ok()
-        }
         "svg" => {
             let root = SVGBackend::new(path, size).into_drawing_area();
             draw_heat_matrix(root, x, yticks, xticks, title, cmap, alpha, display_value).ok()
@@ -281,16 +277,7 @@ fn save_heat_matrix(
     Some(())
 }
 
-/// Returns the preferred output format for genotype-distance plots when the
-/// PDF backend is available.
-#[cfg(feature = "plotting-pdf")]
-fn gt_distance_format() -> &'static str {
-    "pdf"
-}
-
-/// Returns the preferred output format for genotype-distance plots when the
-/// PDF backend is unavailable, falling back to SVG.
-#[cfg(not(feature = "plotting-pdf"))]
+/// Returns the portable default output format for genotype-distance plots.
 fn gt_distance_format() -> &'static str {
     "svg"
 }

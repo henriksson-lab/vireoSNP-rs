@@ -24,7 +24,7 @@ include = [
 ]
 
 [features]
-default = ["plotting", "plotting-pdf", "parallel"]
+default = ["plotting", "parallel"]
 cli = []
 parallel = ["dep:rayon"]
 plotting = ["dep:plotters"]
@@ -58,6 +58,6 @@ hdf5-pure-rust = "0.3"
 memchr = "2"
 memmap2 = "0.9"
 cairo-rs = { version = "0.21", default-features = false, features = ["pdf"], optional = true }
-plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "svg_backend", "ttf"], optional = true }
+plotters = { version = "0.3.7", default-features = false, features = ["svg_backend"], optional = true }
 plotters-cairo = { version = "0.8", optional = true }
 rayon = { version = "1.10", optional = true }
