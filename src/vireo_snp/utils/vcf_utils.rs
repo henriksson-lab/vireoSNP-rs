@@ -806,10 +806,7 @@ pub fn load_VCF(
 /// dense string matrices, and integer vectors used by the sparse layout.
 /// Returns `None` if creation or any dataset write fails.
 pub fn write_VCF_to_hdf5(vcf_dat: &VcfData, out_file: &str) -> Option<()> {
-    let file = match hdf5::File::create(out_file) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
+    let mut file = hdf5_pure_rust::WritableFile::create(out_file).ok()?;
     for (key, values) in [
         ("contigs", &vcf_dat.contigs),
         ("samples", &vcf_dat.samples),
@@ -817,96 +814,54 @@ pub fn write_VCF_to_hdf5(vcf_dat: &VcfData, out_file: &str) -> Option<()> {
         ("comments", &vcf_dat.comments),
     ] {
         if !values.is_empty() {
-            let data: Vec<hdf5::types::VarLenUnicode> = values
-                .iter()
-                .filter_map(|s| s.parse::<hdf5::types::VarLenUnicode>().ok())
-                .collect();
-            if file
-                .new_dataset_builder()
-                .with_data(&data)
-                .create(key)
-                .is_err()
-            {
-                return None;
-            }
+            let data: Vec<&str> = values.iter().map(String::as_str).collect();
+            file.new_dataset_builder(key)
+                .write_vlen_utf8_strings(&data)
+                .ok()?;
         }
     }
     if !vcf_dat.fixed_info.is_empty() {
-        let group = match file.create_group("FixedINFO") {
-            Ok(g) => g,
-            Err(_) => return None,
-        };
+        let mut group = file.create_group("FixedINFO").ok()?;
         for (key, values) in &vcf_dat.fixed_info {
-            let data: Vec<hdf5::types::VarLenUnicode> = values
-                .iter()
-                .filter_map(|s| s.parse::<hdf5::types::VarLenUnicode>().ok())
-                .collect();
-            if group
-                .new_dataset_builder()
-                .with_data(&data)
-                .create(key.as_str())
-                .is_err()
-            {
-                return None;
-            }
+            let data: Vec<&str> = values.iter().map(String::as_str).collect();
+            group
+                .new_dataset_builder(key.as_str())
+                .write_vlen_utf8_strings(&data)
+                .ok()?;
         }
     }
     if let Some(geno_info) = &vcf_dat.geno_info {
-        let group = match file.create_group("GenoINFO") {
-            Ok(g) => g,
-            Err(_) => return None,
-        };
+        let mut group = file.create_group("GenoINFO").ok()?;
         for (key, values) in &geno_info.string_vecs {
-            let data: Vec<hdf5::types::VarLenUnicode> = values
-                .iter()
-                .filter_map(|s| s.parse::<hdf5::types::VarLenUnicode>().ok())
-                .collect();
-            if group
-                .new_dataset_builder()
-                .with_data(&data)
-                .create(key.as_str())
-                .is_err()
-            {
-                return None;
-            }
+            let data: Vec<&str> = values.iter().map(String::as_str).collect();
+            group
+                .new_dataset_builder(key.as_str())
+                .write_vlen_utf8_strings(&data)
+                .ok()?;
         }
         for (key, rows) in &geno_info.string_matrices {
-            let flat: Vec<hdf5::types::VarLenUnicode> = rows
-                .iter()
-                .flatten()
-                .filter_map(|s| s.parse::<hdf5::types::VarLenUnicode>().ok())
-                .collect();
+            let flat: Vec<&str> = rows.iter().flatten().map(String::as_str).collect();
             let shape = (rows.len(), rows.first().map_or(0, Vec::len));
-            if group
-                .new_dataset_builder()
-                .with_data(&flat)
-                .create(key.as_str())
-                .is_err()
-            {
-                return None;
-            }
+            group
+                .new_dataset_builder(key.as_str())
+                .shape(&[shape.0 as u64, shape.1 as u64])
+                .write_vlen_utf8_strings(&flat)
+                .ok()?;
             let shape_key = format!("{key}_shape");
             let shape_data = [shape.0 as i64, shape.1 as i64];
-            if group
-                .new_dataset_builder()
-                .with_data(&shape_data)
-                .create(shape_key.as_str())
-                .is_err()
-            {
-                return None;
-            }
+            group
+                .new_dataset_builder(shape_key.as_str())
+                .write::<i64>(&shape_data)
+                .ok()?;
         }
         for (key, values) in &geno_info.i64_vecs {
-            if group
-                .new_dataset_builder()
-                .with_data(values)
-                .create(key.as_str())
-                .is_err()
-            {
-                return None;
-            }
+            group
+                .new_dataset_builder(key.as_str())
+                .write::<i64>(values)
+                .ok()?;
         }
     }
+    file.flush().ok()?;
     Some(())
 }
 

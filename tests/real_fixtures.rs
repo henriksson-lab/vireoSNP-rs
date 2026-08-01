@@ -363,18 +363,19 @@ fn makes_and_writes_vcf_genoinfo_roundtrip() {
         vcf_utils::write_VCF_to_hdf5(&vcf, &h5_file.to_string_lossy()),
         Some(())
     );
-    let h5 = hdf5::File::open(&h5_file).unwrap();
-    assert_eq!(h5.dataset("variants").unwrap().shape(), vec![5]);
-    assert_eq!(h5.dataset("samples").unwrap().shape(), vec![2]);
-    assert_eq!(h5.dataset("GenoINFO/GT").unwrap().shape(), vec![10]);
+    let h5 = hdf5_pure_rust::File::open(&h5_file).unwrap();
+    assert_eq!(h5.dataset("variants").unwrap().shape().unwrap(), vec![5]);
+    assert_eq!(h5.dataset("samples").unwrap().shape().unwrap(), vec![2]);
     assert_eq!(
-        h5.dataset("GenoINFO/GT_shape")
-            .unwrap()
-            .read_1d::<i64>()
-            .unwrap()
-            .to_vec(),
+        h5.dataset("GenoINFO/GT").unwrap().shape().unwrap(),
         vec![5, 2]
     );
+    let mut gt_shape = vec![0i64; 2];
+    h5.dataset("GenoINFO/GT_shape")
+        .unwrap()
+        .read_into(&mut gt_shape)
+        .unwrap();
+    assert_eq!(gt_shape, vec![5, 2]);
     std::fs::remove_file(out_file).unwrap();
     std::fs::remove_file(h5_file).unwrap();
 }

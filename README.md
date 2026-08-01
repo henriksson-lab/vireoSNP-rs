@@ -2,7 +2,7 @@
 
 Faithful Rust translation of `vireoSNP`, commit  `e3654633f7663732572c03c5dcf9fb00ec43b653`
 
-* 2026-08-01: CI added
+* 2026-08-01: CI added; fixed hdf5 dep
 * 2026-05-10: Possibly working, near 4x faster primarily due to differences in VCF parsing. May add support for more compact file formats in the future. Be vigilant to early translation errors
 
 

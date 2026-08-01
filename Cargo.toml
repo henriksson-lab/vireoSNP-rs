@@ -54,7 +54,7 @@ ndarray = "0.15"
 rand = "0.8"
 statrs = "0.16"
 flate2 = "1"
-hdf5 = "0.8"
+hdf5-pure-rust = "0.3"
 memchr = "2"
 memmap2 = "0.9"
 cairo-rs = { version = "0.21", default-features = false, features = ["pdf"], optional = true }
