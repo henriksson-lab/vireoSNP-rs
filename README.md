@@ -2,7 +2,8 @@
 
 Faithful Rust translation of `vireoSNP`, commit  `e3654633f7663732572c03c5dcf9fb00ec43b653`
 
-* 2026-05-10: Possibly working, near 4x faster primarily due to differences in VCF parsing. May add support for more compact file formats in the future. Same output for 10M reads but need to check corner cases better. Be vigilant to early translation errors
+* 2026-08-01: CI added
+* 2026-05-10: Possibly working, near 4x faster primarily due to differences in VCF parsing. May add support for more compact file formats in the future. Be vigilant to early translation errors
 
 
 ## This is an LLM-mediated faithful (hopefully) translation, not the original code! 
@@ -150,42 +151,45 @@ synth_pool \
 
 ## Benchmarks
 
-The comparison below uses a 10M-scale real cellSNP output directory with 1,848,727 variants, 8 cells, 14,061,090 AD matrix entries, and 14,789,371 DP matrix entries. It was run on an Intel Xeon Gold 6138 CPU @ 2.00 GHz with:
+Original benchmark baseline: upstream `vireoSNP` at commit
+`e3654633f7663732572c03c5dcf9fb00ec43b653`, run through the included Python
+benchmark script.
+
+### 2026-07-14 Public GSE96583 Rerun
+
+The benchmark uses Kang et al. GSE96583/SRP102802, a public mixed-donor 10x PBMC demuxlet study. `SRR5398235` chr22 alignments were streamed
+from SRA with `sam-dump`; the SRA SAM records already include `CB` cell barcode
+and `UB` UMI tags. A covered-position 1000 Genomes phase 3 chr22 VCF was used as
+the candidate SNP list, and cellsnp-lite generated a standard cellSNP directory
+at `.tmp/vireo_gse96583/SRR5398235/cellsnp_chr22_covered50k`.
+
+Prepared input shape: 3,838 variants x 12,856 cells, with 21,672 DP matrix
+entries and 442 AD matrix entries.
 
 ```sh
-cargo build --release --examples
+RUN=SRR5398235 REGION=22 \
+  ROOT=/data/henriksson/github/pres/pres_rustification/.tmp/vireo_gse96583 \
+  /data/henriksson/github/pres/pres_rustification/tools/prepare_gse96583_vireo_cellsnp.sh
 
-/usr/bin/time -v env \
-  BENCH_REPEATS=1 \
-  CELL_SNP_DIR=/path/to/cellSNP/output \
-  target/release/examples/speed_rust
-
-/usr/bin/time -v env \
-  BENCH_REPEATS=1 \
-  CELL_SNP_DIR=/path/to/cellSNP/output \
-  python3 benches/speed_python.py
+python3 /data/henriksson/github/pres/pres_rustification/tools/run_vireo_cellsnp_benchmark.py \
+  --cell-snp-dir /data/henriksson/github/pres/pres_rustification/.tmp/vireo_gse96583/SRR5398235/cellsnp_chr22_covered50k \
+  --out-dir /data/henriksson/github/pres/pres_rustification/.tmp/vireo_gse96583/SRR5398235/bench_compat \
+  --repeats 1
 ```
 
-Wall time by benchmark task:
+Unmodified upstream Python currently fails on this input with SciPy's `binom`
+dtype handling for sparse/dtyped AD/DP slices. The paired Python baseline below
+uses the same original vireo functions with a benchmark-local compatibility
+patch for `get_binom_coeff`/dense AD-DP slices so current SciPy can run.
 
-```text
-task               Rust       original Python   speedup
-load_cells_vcf      8.788 s    49.177 s          5.6x
-read_cellsnp        3.143 s     3.603 s          1.1x
-match_donor_vcf     2.457 s     6.181 s          2.5x
-vireo_fit_slice     0.000342 s  0.011 s         32.5x
-vireo_wrap_slice    0.000441 s  0.261 s        591.4x
-```
+| Implementation | Status | Wall time | Max RSS | Notes |
+|---|---|---:|---:|---|
+| Rust | completed | 0.91 s | 255,468 KB | `BENCH_REPEATS=1` |
+| original Python | failed | 2.14 s | 381,204 KB | unmodified script, SciPy `binom` dtype error |
+| original Python compatibility baseline | completed | 1.96 s | 381,700 KB | original vireo functions with benchmark-local dtype patch |
 
-Whole benchmark process:
-
-```text
-implementation     wall time    speed ratio    max RSS
-Rust               18.77 s      3.6x faster    6.24 GiB
-original Python    67.82 s      1.0x          8.45 GiB
-```
-
-These numbers are workload- and machine-specific. The benchmark scripts are included so the comparison can be rerun on local data.
+Roll-up against the Python compatibility baseline: 2.15x original/Rust wall-time
+speedup and 0.67x Rust/Python peak RSS ratio.
 
 
 ## Citation
