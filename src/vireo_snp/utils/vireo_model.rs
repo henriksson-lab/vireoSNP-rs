@@ -2,7 +2,7 @@
 //!
 //! The prior can be set via [`Vireo::set_prior`] before fitting the model.
 
-use crate::vireo_snp::utils::sparse_counts::SparseCounts;
+use crate::vireo_snp::utils::count_matrix::{AlleleCounts, CountMatrix};
 use crate::vireo_snp::utils::vireo_base;
 use ndarray::{Array2, Array3, Axis};
 use rand::rngs::StdRng;
@@ -190,6 +190,10 @@ impl Vireo {
             Some(x) => x,
             None => Array2::from_elem(beta_mu_prior.raw_dim(), 50.0),
         };
+        // One row serves all variants. In ASE mode each has a posterior of its own.
+        let theta_shape = self.beta_mu.raw_dim();
+        let beta_mu_prior = beta_mu_prior.broadcast(theta_shape)?.to_owned();
+        let beta_sum_prior = beta_sum_prior.broadcast(theta_shape)?.to_owned();
         self.theta_s1_prior = &beta_mu_prior * &beta_sum_prior;
         self.theta_s2_prior = (&beta_mu_prior * -1.0 + 1.0) * &beta_sum_prior;
         self.id_prior = match id_prior {
@@ -249,11 +253,11 @@ impl Vireo {
     /// Coordinate-ascent update for theta's posterior parameters (`beta_mu`, `beta_sum`).
     ///
     /// `ad` carries alternative-allele counts and `dp` total depths; they must share shape.
-    pub fn update_theta_size(&mut self, ad: &Array2<f64>, dp: &Array2<f64>) -> Option<()> {
-        self.update_theta_size_sparse(&SparseCounts::new(ad, dp)?)
+    pub fn update_theta_size(&mut self, ad: &CountMatrix, dp: &CountMatrix) -> Option<()> {
+        self.update_theta_size_counts(&AlleleCounts::new(ad, dp)?)
     }
 
-    fn update_theta_size_sparse(&mut self, counts: &SparseCounts) -> Option<()> {
+    fn update_theta_size_counts(&mut self, counts: &AlleleCounts) -> Option<()> {
         let gt_prob = &self.gt_prob;
         let (s1_gt, ss_gt) = counts.dot_id_prob(&self.id_prob)?;
         let s2_gt = &ss_gt - &s1_gt;
@@ -295,11 +299,11 @@ impl Vireo {
     /// Coordinate-ascent update for the cell-to-donor assignment probability `id_prob`.
     ///
     /// Returns the per-cell, per-donor log-likelihood matrix used in the update.
-    pub fn update_ID_prob(&mut self, ad: &Array2<f64>, dp: &Array2<f64>) -> Option<Array2<f64>> {
-        self.update_ID_prob_sparse(&SparseCounts::new(ad, dp)?)
+    pub fn update_ID_prob(&mut self, ad: &CountMatrix, dp: &CountMatrix) -> Option<Array2<f64>> {
+        self.update_ID_prob_counts(&AlleleCounts::new(ad, dp)?)
     }
 
-    fn update_ID_prob_sparse(&mut self, counts: &SparseCounts) -> Option<Array2<f64>> {
+    fn update_ID_prob_counts(&mut self, counts: &AlleleCounts) -> Option<Array2<f64>> {
         let theta_s1 = self.theta_s1()?;
         let theta_s2 = self.theta_s2()?;
         let log_lik = counts.cell_log_lik(
@@ -315,11 +319,11 @@ impl Vireo {
     }
 
     /// Coordinate-ascent update for the per-variant per-donor genotype probability `gt_prob`.
-    pub fn update_GT_prob(&mut self, ad: &Array2<f64>, dp: &Array2<f64>) -> Option<()> {
-        self.update_GT_prob_sparse(&SparseCounts::new(ad, dp)?)
+    pub fn update_GT_prob(&mut self, ad: &CountMatrix, dp: &CountMatrix) -> Option<()> {
+        self.update_GT_prob_counts(&AlleleCounts::new(ad, dp)?)
     }
 
-    fn update_GT_prob_sparse(&mut self, counts: &SparseCounts) -> Option<()> {
+    fn update_GT_prob_counts(&mut self, counts: &AlleleCounts) -> Option<()> {
         let gt_prior = &self.gt_prior;
         let (s1_gt, ss_gt) = counts.dot_id_prob(&self.id_prob)?;
         let s2_gt = &ss_gt - &s1_gt;
@@ -392,27 +396,25 @@ impl Vireo {
     /// `epsilon_conv` (after at least `min_iter` iterations). `delay_fit_theta`
     /// suppresses theta updates for the first N iterations. Returns the ELBO trace
     /// (one entry per iteration actually run).
-    pub fn _fit_VB(
+    fn _fit_VB(
         &mut self,
-        ad: &Array2<f64>,
-        dp: &Array2<f64>,
+        counts: &AlleleCounts,
         max_iter: usize,
         min_iter: usize,
         epsilon_conv: f64,
         delay_fit_theta: usize,
         _verbose: bool,
     ) -> Option<Vec<f64>> {
-        let counts = SparseCounts::new(ad, dp)?;
         let mut elbo = vec![0.0; max_iter];
         let mut last = 0usize;
         for it in 0..max_iter {
             if self.learn_theta && it >= delay_fit_theta {
-                self.update_theta_size_sparse(&counts)?;
+                self.update_theta_size_counts(counts)?;
             }
             if self.learn_gt {
-                self.update_GT_prob_sparse(&counts)?;
+                self.update_GT_prob_counts(counts)?;
             }
-            let log_lik_id = self.update_ID_prob_sparse(&counts)?;
+            let log_lik_id = self.update_ID_prob_counts(counts)?;
             elbo[it] = self.get_ELBO(&log_lik_id)?;
             last = it;
             if it > min_iter
@@ -439,8 +441,8 @@ impl Vireo {
     /// * `verbose` - Whether to print log information.
     pub fn fit(
         &mut self,
-        ad: &Array2<f64>,
-        dp: &Array2<f64>,
+        ad: &CountMatrix,
+        dp: &CountMatrix,
         max_iter: usize,
         min_iter: usize,
         epsilon_conv: Option<f64>,
@@ -449,19 +451,36 @@ impl Vireo {
         _n_inits: Option<usize>,
         _nproc: usize,
     ) -> Option<()> {
+        self.fit_counts(
+            &AlleleCounts::new(ad, dp)?,
+            max_iter,
+            min_iter,
+            epsilon_conv,
+            delay_fit_theta,
+            verbose,
+        )
+    }
+
+    /// Like [`Vireo::fit`], for counts that are joined already.
+    pub(crate) fn fit_counts(
+        &mut self,
+        counts: &AlleleCounts,
+        max_iter: usize,
+        min_iter: usize,
+        epsilon_conv: Option<f64>,
+        delay_fit_theta: usize,
+        verbose: bool,
+    ) -> Option<()> {
         let epsilon_conv = epsilon_conv.unwrap_or(1e-2);
         let mut elbo = self._fit_VB(
-            ad,
-            dp,
+            counts,
             max_iter,
             min_iter,
             epsilon_conv,
             delay_fit_theta,
             verbose,
         )?;
-        let binom_coeff = vireo_base::get_binom_coeff(ad, dp, 700.0)
-            .iter()
-            .sum::<f64>();
+        let binom_coeff = vireo_base::log_binom_coeffs(counts, 700.0).sum::<f64>();
         for v in &mut elbo {
             *v += binom_coeff;
         }

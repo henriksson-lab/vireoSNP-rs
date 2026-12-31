@@ -11,7 +11,7 @@ use crate::vireo_snp::utils::io_utils;
 use crate::vireo_snp::utils::vcf_utils;
 use crate::vireo_snp::utils::vireo_base;
 use crate::vireo_snp::utils::vireo_wrap::{self, VireoWrapResult};
-use ndarray::{s, Axis};
+use ndarray::Axis;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -139,62 +139,6 @@ pub fn fit(cell_data: impl Into<String>) -> FitBuilder {
     VireoSnpBuilder::new().cell_data(cell_data)
 }
 
-/// Return a column-slice (cells) of a [`io_utils::CountMatrix`], or `None`
-/// when the range is out of bounds. Used to honour the `--cellRange` option.
-fn subset_count_matrix_columns(
-    mat: &io_utils::CountMatrix,
-    start: usize,
-    end: usize,
-) -> Option<io_utils::CountMatrix> {
-    match mat {
-        io_utils::CountMatrix::Dense(x) => {
-            if start > end || end > x.ncols() {
-                return None;
-            }
-            Some(io_utils::CountMatrix::Dense(
-                x.slice(s![.., start..end]).to_owned(),
-            ))
-        }
-        io_utils::CountMatrix::DenseU32(x) => {
-            if start > end || end > x.ncols() {
-                return None;
-            }
-            Some(io_utils::CountMatrix::DenseU32(
-                x.slice(s![.., start..end]).to_owned(),
-            ))
-        }
-        io_utils::CountMatrix::SparseCsc {
-            nrows,
-            ncols,
-            indptr,
-            indices,
-            data,
-        } => {
-            if start > end || end > *ncols {
-                return None;
-            }
-            let mut out_indptr = Vec::with_capacity(end - start + 1);
-            let mut out_indices = Vec::new();
-            let mut out_data = Vec::new();
-            out_indptr.push(0);
-            for col in start..end {
-                for p in indptr[col]..indptr[col + 1] {
-                    out_indices.push(indices[p]);
-                    out_data.push(data[p]);
-                }
-                out_indptr.push(out_indices.len());
-            }
-            Some(io_utils::CountMatrix::SparseCsc {
-                nrows: *nrows,
-                ncols: end - start,
-                indptr: out_indptr,
-                indices: out_indices,
-                data: out_data,
-            })
-        }
-    }
-}
-
 /// Restrict the cells in `cell_dat` to the half-open range `[start, end)`,
 /// subsetting both the sample list and every count layer in place.
 fn subset_cell_range(cell_dat: &mut io_utils::CellData, start: usize, end: usize) -> Result<()> {
@@ -208,7 +152,8 @@ fn subset_cell_range(cell_dat: &mut io_utils::CellData, start: usize, end: usize
         cell_dat.samples = cell_dat.samples[start..end].to_vec();
     }
     for mat in cell_dat.layers.values_mut() {
-        *mat = subset_count_matrix_columns(mat, start, end)
+        *mat = mat
+            .select_columns(start..end)
             .ok_or_else(|| VireoError::InvalidCellRange(format!("{start}-{end}")))?;
     }
     Ok(())
@@ -509,13 +454,9 @@ impl VireoSnpBuilder {
                 let layers = match &cell_vcf.geno_info {
                     Some(value) => {
                         let keys = ["AD".to_string(), "DP".to_string()];
-                        vcf_utils::read_sparse_GeneINFO(value, Some(&keys), None)
-                            .ok_or_else(|| {
-                                VireoError::ReadCellVcfGenoInfoFailed(cell_data_path.clone())
-                            })?
-                            .into_iter()
-                            .map(|(k, v)| (k, io_utils::CountMatrix::Dense(v)))
-                            .collect()
+                        vcf_utils::read_sparse_GeneINFO(value, Some(&keys), None).ok_or_else(
+                            || VireoError::ReadCellVcfGenoInfoFailed(cell_data_path.clone()),
+                        )?
                     }
                     _ => {
                         return Err(VireoError::ReadCellVcfGenoInfoFailed(
@@ -538,12 +479,11 @@ impl VireoSnpBuilder {
         if let Some((start, end)) = self.cell_range {
             subset_cell_range(&mut cell_dat, start, end)?;
         }
-        let n_var = match cell_dat.layers.get("AD") {
-            Some(io_utils::CountMatrix::Dense(v)) => v.nrows(),
-            Some(io_utils::CountMatrix::DenseU32(v)) => v.nrows(),
-            Some(io_utils::CountMatrix::SparseCsc { nrows, .. }) => *nrows,
-            None => return Err(VireoError::MissingLayer("AD")),
-        };
+        let n_var = cell_dat
+            .layers
+            .get("AD")
+            .ok_or(VireoError::MissingLayer("AD"))?
+            .nrows();
         if n_var == 0 {
             return Err(VireoError::NoVariants);
         }
@@ -614,52 +554,13 @@ impl VireoSnpBuilder {
         let n_donor = self.n_donor.unwrap_or(donor_names.len() as i64);
         let n_extra_donor = if learn_gt { self.n_extra_donor } else { 0 };
         let n_init = if learn_gt { self.n_init } else { 1 };
-        let ad_arr = match cell_dat.layers.get("AD") {
-            Some(io_utils::CountMatrix::Dense(v)) => v.clone(),
-            Some(io_utils::CountMatrix::DenseU32(v)) => v.mapv(|x| x as f64),
-            Some(io_utils::CountMatrix::SparseCsc {
-                nrows,
-                ncols,
-                indptr,
-                indices,
-                data,
-            }) => {
-                let mut out = ndarray::Array2::<f64>::zeros((*nrows, *ncols));
-                for col in 0..*ncols {
-                    for p in indptr[col]..indptr[col + 1] {
-                        out[[indices[p], col]] = data[p];
-                    }
-                }
-                out
-            }
-            _ => return Err(VireoError::MissingLayer("AD")),
+        let mut take_layer = |name| {
+            let layer = cell_dat.layers.remove(name);
+            layer.ok_or(VireoError::MissingLayer(name))
         };
-        let dp_arr = match cell_dat.layers.get("DP") {
-            Some(io_utils::CountMatrix::Dense(v)) => v.clone(),
-            Some(io_utils::CountMatrix::DenseU32(v)) => v.mapv(|x| x as f64),
-            Some(io_utils::CountMatrix::SparseCsc {
-                nrows,
-                ncols,
-                indptr,
-                indices,
-                data,
-            }) => {
-                let mut out = ndarray::Array2::<f64>::zeros((*nrows, *ncols));
-                for col in 0..*ncols {
-                    for p in indptr[col]..indptr[col + 1] {
-                        out[[indices[p], col]] = data[p];
-                    }
-                }
-                out
-            }
-            _ => return Err(VireoError::MissingLayer("DP")),
-        };
-        let n_vars_vec: Vec<f64> = dp_arr
-            .mapv(|v| if v > 0.0 { 1.0 } else { 0.0 })
-            .sum_axis(Axis(0))
-            .iter()
-            .copied()
-            .collect();
+        let ad_arr = take_layer("AD")?;
+        let dp_arr = take_layer("DP")?;
+        let n_vars_vec: Vec<f64> = dp_arr.column_nnz().into_iter().map(|n| n as f64).collect();
         let res = vireo_wrap::vireo_wrap(
             &ad_arr,
             &dp_arr,
@@ -707,7 +608,7 @@ impl VireoSnpBuilder {
             if cfg!(feature = "plotting") && !self.no_plot && self.vartrix_data.is_none() {
                 // Plot only the variants with enough reads.
                 let covered: Vec<usize> = dp_arr
-                    .sum_axis(Axis(1))
+                    .row_sums()
                     .iter()
                     .enumerate()
                     .filter(|(_, &depth)| depth > 3.0 * n_donor as f64)
@@ -736,12 +637,11 @@ impl VireoSnpBuilder {
             .as_ref()
             .filter(|_| learn_gt && !cell_dat.variants.is_empty())
         {
-            let geno_info = vcf_utils::GenoINFO_maker(
-                &res.gt_prob,
-                &ad_arr.dot(&res.id_prob),
-                &dp_arr.dot(&res.id_prob),
-            )
-            .ok_or_else(|| VireoError::DonorVcfOutputFailed(out_dir.clone()))?;
+            let donor_reads = |counts: &io_utils::CountMatrix| counts.dot(&res.id_prob);
+            let geno_info = donor_reads(&ad_arr)
+                .zip(donor_reads(&dp_arr))
+                .and_then(|(ad, dp)| vcf_utils::GenoINFO_maker(&res.gt_prob, &ad, &dp))
+                .ok_or_else(|| VireoError::DonorVcfOutputFailed(out_dir.clone()))?;
             let out_dat = vcf_utils::VcfData {
                 variants: cell_dat.variants,
                 fixed_info: cell_dat.fixed_info,

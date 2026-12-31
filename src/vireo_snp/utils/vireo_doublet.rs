@@ -1,9 +1,9 @@
 //! Doublet prediction routines for the Vireo SNP model.
 
-use crate::vireo_snp::utils::sparse_counts::SparseCounts;
+use crate::vireo_snp::utils::count_matrix::{AlleleCounts, CountMatrix};
 use crate::vireo_snp::utils::variant_select;
 use crate::vireo_snp::utils::vireo_base;
-use ndarray::{Array1, Array2, Array3};
+use ndarray::{Array1, Array2, Array3, Axis};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 #[cfg(feature = "parallel")]
@@ -35,13 +35,13 @@ pub fn predict_doublet(
     beta_mu: &Array2<f64>,
     beta_sum: &Array2<f64>,
     id_prior: Option<&Array2<f64>>,
-    ad: &Array2<f64>,
-    dp: &Array2<f64>,
+    ad: &CountMatrix,
+    dp: &CountMatrix,
     _update_gt: bool,
     _update_id: bool,
     doublet_rate_prior: Option<f64>,
 ) -> Option<(Array2<f64>, Array2<f64>, Vec<f64>)> {
-    if ad.raw_dim() != dp.raw_dim() {
+    if ad.dim() != dp.dim() {
         return None;
     }
     let id_prior = match id_prior {
@@ -68,7 +68,7 @@ pub fn predict_doublet(
     }
     let theta_s1 = &beta_sum_both * &beta_mu_both;
     let theta_s2 = &beta_sum_both * &beta_mu_both.mapv(|v| 1.0 - v);
-    let log_lik_id = SparseCounts::new(ad, dp)?.cell_log_lik(
+    let log_lik_id = AlleleCounts::new(ad, dp)?.cell_log_lik(
         &gt_both,
         &theta_s1.mapv(digamma),
         &theta_s2.mapv(digamma),
@@ -316,12 +316,12 @@ pub fn predit_ambient(
     gt_prob: &Array3<f64>,
     beta_mu: &Array2<f64>,
     id_prob: &Array2<f64>,
-    ad: &Array2<f64>,
-    dp: &Array2<f64>,
+    ad: &CountMatrix,
+    dp: &CountMatrix,
     nproc: usize,
     min_elbo_gain: Option<f64>,
 ) -> Option<(Array2<f64>, Array2<f64>, Vec<f64>)> {
-    if ad.raw_dim() != dp.raw_dim() {
+    if ad.dim() != dp.dim() {
         return None;
     }
     let mut theta_mat = Array2::<f64>::zeros((gt_prob.shape()[0], gt_prob.shape()[1]));
@@ -339,51 +339,35 @@ pub fn predit_ambient(
         .enumerate()
         .filter_map(|(i, &v)| if v >= min_elbo_gain { Some(i) } else { None })
         .collect();
-    let mut theta_use = Array2::<f64>::zeros((snp_idx.len(), theta_mat.ncols()));
-    let mut ad_use = Array2::<f64>::zeros((snp_idx.len(), ad.ncols()));
-    let mut dp_use = Array2::<f64>::zeros((snp_idx.len(), dp.ncols()));
-    for (new_i, &old_i) in snp_idx.iter().enumerate() {
-        theta_use.row_mut(new_i).assign(&theta_mat.row(old_i));
-        ad_use.row_mut(new_i).assign(&ad.row(old_i));
-        dp_use.row_mut(new_i).assign(&dp.row(old_i));
-    }
+    let theta_use = theta_mat.select(Axis(0), &snp_idx);
+    // One row per cell. Only the counts of the cell being fitted are expanded.
+    let ad_cells = ad.select_rows(&snp_idx).transpose();
+    let dp_cells = dp.select_rows(&snp_idx).transpose();
+    let expand = |cells: &CountMatrix, cell: usize| {
+        let mut full = Array1::<f64>::zeros(snp_idx.len());
+        for (snp, count) in cells.row(cell) {
+            full[snp] = count;
+        }
+        full
+    };
+    let fit_cell = |cell: usize| {
+        let (ad, dp) = (expand(&ad_cells, cell), expand(&dp_cells, cell));
+        _fit_EM_ambient(&ad, &dp, &theta_use, None, None, None, None, true, false)
+    };
+    let n_cell = ad.ncols();
     #[cfg(feature = "parallel")]
-    let per_cell: Vec<(Array1<f64>, Vec<f64>, f64)> = if nproc > 1 && ad_use.ncols() > 1 {
-        (0..ad_use.ncols())
-            .into_par_iter()
-            .map(|cell| {
-                let ad_col = ad_use.column(cell).to_owned();
-                let dp_col = dp_use.column(cell).to_owned();
-                _fit_EM_ambient(
-                    &ad_col, &dp_col, &theta_use, None, None, None, None, true, false,
-                )
-            })
-            .collect::<Option<Vec<_>>>()?
+    let per_cell: Option<Vec<_>> = if nproc > 1 && n_cell > 1 {
+        (0..n_cell).into_par_iter().map(fit_cell).collect()
     } else {
-        (0..ad_use.ncols())
-            .map(|cell| {
-                let ad_col = ad_use.column(cell).to_owned();
-                let dp_col = dp_use.column(cell).to_owned();
-                _fit_EM_ambient(
-                    &ad_col, &dp_col, &theta_use, None, None, None, None, true, false,
-                )
-            })
-            .collect::<Option<Vec<_>>>()?
+        (0..n_cell).map(fit_cell).collect()
     };
     #[cfg(not(feature = "parallel"))]
-    let per_cell: Vec<(Array1<f64>, Vec<f64>, f64)> = (0..ad_use.ncols())
-        .map(|cell| {
-            let ad_col = ad_use.column(cell).to_owned();
-            let dp_col = dp_use.column(cell).to_owned();
-            _fit_EM_ambient(
-                &ad_col, &dp_col, &theta_use, None, None, None, None, true, false,
-            )
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let per_cell: Option<Vec<_>> = (0..n_cell).map(fit_cell).collect();
+    let per_cell = per_cell?;
 
-    let mut psi_mat = Array2::<f64>::zeros((ad_use.ncols(), theta_use.ncols()));
-    let mut psi_var = Array2::<f64>::zeros((ad_use.ncols(), theta_use.ncols()));
-    let mut psi_loglik = Vec::with_capacity(ad_use.ncols());
+    let mut psi_mat = Array2::<f64>::zeros((n_cell, theta_use.ncols()));
+    let mut psi_var = Array2::<f64>::zeros((n_cell, theta_use.ncols()));
+    let mut psi_loglik = Vec::with_capacity(n_cell);
     for (cell, (psi, var, llr)) in per_cell.into_iter().enumerate() {
         if psi.len() != theta_use.ncols() || var.len() != theta_use.ncols() {
             return None;

@@ -1,31 +1,15 @@
-use ndarray::s;
 use std::env;
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
+use vireosnp_rs::vireo_snp::utils::count_matrix::CountMatrix;
 use vireosnp_rs::vireo_snp::utils::vireo_model::Vireo;
 use vireosnp_rs::vireo_snp::utils::{io_utils, vcf_utils, vireo_wrap};
 
-fn dense(mat: &io_utils::CountMatrix) -> ndarray::Array2<f64> {
-    match mat {
-        io_utils::CountMatrix::Dense(x) => x.clone(),
-        io_utils::CountMatrix::DenseU32(x) => x.mapv(|v| v as f64),
-        io_utils::CountMatrix::SparseCsc {
-            nrows,
-            ncols,
-            indptr,
-            indices,
-            data,
-        } => {
-            let mut out = ndarray::Array2::<f64>::zeros((*nrows, *ncols));
-            for col in 0..*ncols {
-                for p in indptr[col]..indptr[col + 1] {
-                    out[[indices[p], col]] = data[p];
-                }
-            }
-            out
-        }
-    }
+/// The first variants and cells of a matrix.
+fn corner(counts: &CountMatrix, n_var: usize, n_cell: usize) -> CountMatrix {
+    let rows: Vec<usize> = (0..n_var).collect();
+    counts.select_rows(&rows).select_columns(0..n_cell).unwrap()
 }
 
 fn main() {
@@ -91,12 +75,8 @@ fn main() {
         io_utils::read_cellSNP(&cell_snp_dir, Some(&["AD".to_string(), "DP".to_string()])).unwrap();
     let n_var80 = 80.min(dat.variants.len());
     let n_cell60 = 60.min(dat.samples.len());
-    let ad80 = dense(dat.layers.get("AD").unwrap())
-        .slice(s![0..n_var80, 0..n_cell60])
-        .to_owned();
-    let dp80 = dense(dat.layers.get("DP").unwrap())
-        .slice(s![0..n_var80, 0..n_cell60])
-        .to_owned();
+    let ad80 = corner(dat.layers.get("AD").unwrap(), n_var80, n_cell60);
+    let dp80 = corner(dat.layers.get("DP").unwrap(), n_var80, n_cell60);
     let mut samples = Vec::new();
     for _ in 0..fit_repeats {
         let mut model = Vireo::default();
@@ -117,12 +97,8 @@ fn main() {
 
     let n_var50 = 50.min(dat.variants.len());
     let n_cell24 = 24.min(dat.samples.len());
-    let ad50 = dense(dat.layers.get("AD").unwrap())
-        .slice(s![0..n_var50, 0..n_cell24])
-        .to_owned();
-    let dp50 = dense(dat.layers.get("DP").unwrap())
-        .slice(s![0..n_var50, 0..n_cell24])
-        .to_owned();
+    let ad50 = corner(dat.layers.get("AD").unwrap(), n_var50, n_cell24);
+    let dp50 = corner(dat.layers.get("DP").unwrap(), n_var50, n_cell24);
     let mut samples = Vec::new();
     for _ in 0..fit_repeats {
         let t0 = Instant::now();

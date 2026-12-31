@@ -1,5 +1,6 @@
 //! Wrap function for running the Vireo model with multiple initialisations.
 
+use crate::vireo_snp::utils::count_matrix::{AlleleCounts, CountMatrix};
 use crate::vireo_snp::utils::vireo_base;
 use crate::vireo_snp::utils::vireo_doublet;
 use crate::vireo_snp::utils::vireo_model::Vireo;
@@ -34,8 +35,8 @@ pub struct VireoWrapResult {
 /// Used to run model fitting as a parallel task across multiple initialisations.
 pub fn _model_fit(
     mut model: Vireo,
-    ad: &Array2<f64>,
-    dp: &Array2<f64>,
+    ad: &CountMatrix,
+    dp: &CountMatrix,
     max_iter: usize,
     delay_fit_theta: usize,
 ) -> Option<Vireo> {
@@ -86,8 +87,7 @@ fn reorder_id_donors(id_prob: &Array2<f64>, donors: &[usize]) -> Array2<f64> {
 /// Each initialisation gets its own `seed`, so that it explores a different
 /// starting point.
 fn fit_initial_model(
-    ad_arr: &Array2<f64>,
-    dp_arr: &Array2<f64>,
+    counts: &AlleleCounts,
     gt_prior_use: Option<&Array3<f64>>,
     n_donor_use: usize,
     n_gt_usize: usize,
@@ -102,8 +102,8 @@ fn fit_initial_model(
     model.set_rng_seed(seed);
     let gt_init = gt_prior_use.cloned();
     model.__init__(
-        ad_arr.ncols(),
-        ad_arr.nrows(),
+        counts.n_cell(),
+        counts.n_var(),
         n_donor_use,
         n_gt_usize,
         learn_gt_bool,
@@ -116,16 +116,13 @@ fn fit_initial_model(
         gt_init.clone(),
     )?;
     model.set_prior(gt_init, None, None, None, None)?;
-    model.fit(
-        ad_arr,
-        dp_arr,
+    model.fit_counts(
+        counts,
         max_iter_init_usize,
         5,
         None,
         delay_fit_theta_usize,
         false,
-        None,
-        1,
     )?;
     Some(model)
 }
@@ -140,8 +137,8 @@ fn fit_initial_model(
 /// Returns `None` if no donor count can be determined or if any of the
 /// underlying model-fitting or prediction steps fail.
 pub fn vireo_wrap(
-    ad_arr: &Array2<f64>,
-    dp_arr: &Array2<f64>,
+    ad_arr: &CountMatrix,
+    dp_arr: &CountMatrix,
     gt_prior_arr: Option<&ndarray::Array3<f64>>,
     n_donor: Option<usize>,
     learn_gt_bool: bool,
@@ -183,6 +180,7 @@ pub fn vireo_wrap(
     } else {
         None
     };
+    let counts = AlleleCounts::new(ad_arr, dp_arr)?;
     // One seed per model. Drawing them keeps the starts of different values of
     // `random_seed` apart; `random_seed + im` would share nearly all of them.
     let mut seed_rng = StdRng::seed_from_u64(random_seed.unwrap_or(0));
@@ -193,8 +191,7 @@ pub fn vireo_wrap(
             .into_par_iter()
             .map(|im| {
                 fit_initial_model(
-                    ad_arr,
-                    dp_arr,
+                    &counts,
                     gt_prior_use.as_ref(),
                     n_donor_use,
                     n_gt_usize,
@@ -211,8 +208,7 @@ pub fn vireo_wrap(
         (0..n_init)
             .map(|im| {
                 fit_initial_model(
-                    ad_arr,
-                    dp_arr,
+                    &counts,
                     gt_prior_use.as_ref(),
                     n_donor_use,
                     n_gt_usize,
@@ -230,8 +226,7 @@ pub fn vireo_wrap(
     let mut models: Vec<Vireo> = (0..n_init)
         .map(|im| {
             fit_initial_model(
-                ad_arr,
-                dp_arr,
+                &counts,
                 gt_prior_use.as_ref(),
                 n_donor_use,
                 n_gt_usize,
@@ -251,7 +246,7 @@ pub fn vireo_wrap(
     let best_idx = vireo_base::argmax(elbo_all.iter().copied());
     let mut model = models.remove(best_idx);
     if n_extra_donor == 0 {
-        model.fit(ad_arr, dp_arr, 200, 5, None, 0, false, None, 1)?;
+        model.fit_counts(&counts, 200, 5, None, 0, false)?;
     } else {
         let gt_prob = model.gt_prob.clone();
         let id_prob_arr = model.id_prob.clone();
@@ -278,17 +273,7 @@ pub fn vireo_wrap(
             gt_init.clone(),
         )?;
         next.set_prior(gt_init, None, None, None, None)?;
-        next.fit(
-            ad_arr,
-            dp_arr,
-            200,
-            5,
-            None,
-            delay_fit_theta_usize,
-            false,
-            None,
-            1,
-        )?;
+        next.fit_counts(&counts, 200, 5, None, delay_fit_theta_usize, false)?;
         model = next;
     }
     if let Some(gt_prior) = gt_prior_arr {
@@ -317,7 +302,7 @@ pub fn vireo_wrap(
                 None,
                 Some(gt_prior_use),
             )?;
-            next.fit(ad_arr, dp_arr, 200, 20, None, 0, false, None, 1)?;
+            next.fit_counts(&counts, 200, 20, None, 0, false)?;
             model = next;
         } else if n_donor_base > gt_prior.shape()[1] {
             let mut gt_prior_use = model.gt_prob.clone();
@@ -352,7 +337,7 @@ pub fn vireo_wrap(
                 Some(gt_prior_use.clone()),
             )?;
             next.set_prior(Some(gt_prior_use), None, None, None, None)?;
-            next.fit(ad_arr, dp_arr, 200, 20, None, 0, false, None, 1)?;
+            next.fit_counts(&counts, 200, 20, None, 0, false)?;
             model = next;
         }
     }

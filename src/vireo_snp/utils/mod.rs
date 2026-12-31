@@ -1,7 +1,7 @@
 pub mod base_utils;
 pub mod bmm_model;
+pub mod count_matrix;
 pub mod io_utils;
-mod sparse_counts;
 pub mod variant_select;
 pub mod vcf_utils;
 pub mod vireo_base;

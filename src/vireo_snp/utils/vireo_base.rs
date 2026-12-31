@@ -1,3 +1,4 @@
+use crate::vireo_snp::utils::count_matrix::{AlleleCounts, CountMatrix};
 use ndarray::{Array1, Array2, Array3, ArrayBase, Axis, Data, Dimension, RemoveAxis};
 use statrs::function::beta::ln_beta;
 use statrs::function::gamma::{digamma, ln_gamma};
@@ -103,29 +104,28 @@ pub(crate) fn argmax(values: impl IntoIterator<Item = f64>) -> usize {
 }
 
 /// Computes log binomial coefficients `log(C(dp, ad))` for entries where
-/// `dp > 0`, clipping each value to `max_val` and rounding to `f32` precision.
+/// `dp > 0`, variant by variant, clipping each value to `max_val` and rounding
+/// to `f32` precision. Returns `None` if the shapes differ.
 ///
 /// The 64-bit floating point representation tops out around `e**700`, close to
 /// `binom(1000, 500)`, hence the `max_val` cap. Prefer [`logbincoeff`] for new
 /// code.
-pub fn get_binom_coeff<S1, S2, D>(
-    ad: &ArrayBase<S1, D>,
-    dp: &ArrayBase<S2, D>,
+pub fn get_binom_coeff(ad: &CountMatrix, dp: &CountMatrix, max_val: f64) -> Option<Vec<f64>> {
+    Some(log_binom_coeffs(&AlleleCounts::new(ad, dp)?, max_val).collect())
+}
+
+/// The values of [`get_binom_coeff`].
+pub(crate) fn log_binom_coeffs(
+    counts: &AlleleCounts,
     max_val: f64,
-) -> Vec<f64>
-where
-    S1: Data<Elem = f64>,
-    S2: Data<Elem = f64>,
-    D: Dimension,
-{
-    ad.iter()
-        .zip(dp.iter())
-        .filter(|(_, dp)| **dp > 0.0)
-        .map(|(ad, dp)| {
+) -> impl Iterator<Item = f64> + '_ {
+    counts
+        .pairs()
+        .filter(|&(_, dp)| dp > 0.0)
+        .map(move |(ad, dp)| {
             let v = ln_gamma(dp + 1.0) - ln_gamma(ad + 1.0) - ln_gamma(dp - ad + 1.0);
             v.min(max_val) as f32 as f64
         })
-        .collect()
 }
 
 /// Computes `log(n! / (k! (n - k)!))` element-wise via `ln_gamma`.

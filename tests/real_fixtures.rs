@@ -6,6 +6,7 @@ use vireosnp_rs::vireo_snp::utils::vireo_model::Vireo;
 use vireosnp_rs::vireo_snp::utils::{
     base_utils,
     bmm_model::BinomMixtureVB,
+    count_matrix::CountMatrix,
     io_utils, variant_select, vcf_utils, vireo_base,
     vireo_bulk::{self, VireoBulk},
     vireo_doublet, vireo_wrap,
@@ -13,26 +14,8 @@ use vireosnp_rs::vireo_snp::utils::{
 #[cfg(feature = "cli")]
 use vireosnp_rs::vireo_snp::vireo::{self, VireoError};
 
-fn dense(mat: &io_utils::CountMatrix) -> Array2<f64> {
-    match mat {
-        io_utils::CountMatrix::Dense(x) => x.clone(),
-        io_utils::CountMatrix::DenseU32(x) => x.mapv(|v| v as f64),
-        io_utils::CountMatrix::SparseCsc {
-            nrows,
-            ncols,
-            indptr,
-            indices,
-            data,
-        } => {
-            let mut out = Array2::<f64>::zeros((*nrows, *ncols));
-            for col in 0..*ncols {
-                for p in indptr[col]..indptr[col + 1] {
-                    out[[indices[p], col]] = data[p];
-                }
-            }
-            out
-        }
-    }
+fn dense(mat: &CountMatrix) -> Array2<f64> {
+    mat.to_dense()
 }
 
 fn read_gz(path: &std::path::Path) -> String {
@@ -110,19 +93,9 @@ fn reads_representative_sparse_cellsnp_matrixmarket_layers() {
     let ad = dat.layers.get("AD").expect("missing AD");
     let dp = dat.layers.get("DP").expect("missing DP");
     for layer in [ad, dp] {
-        match layer {
-            io_utils::CountMatrix::SparseCsc {
-                nrows, ncols, data, ..
-            } => {
-                assert_eq!((*nrows, *ncols), (dat.variants.len(), dat.samples.len()));
-                let density = data.len() as f64 / (*nrows as f64 * *ncols as f64);
-                assert!(
-                    density < 0.05,
-                    "expected sparse representative fixture, observed density {density}"
-                );
-            }
-            _ => panic!("expected MatrixMarket layer to remain sparse before fitting"),
-        }
+        assert_eq!(layer.dim(), (dat.variants.len(), dat.samples.len()));
+        let density = layer.nnz() as f64 / layer.nrows() as f64 / layer.ncols() as f64;
+        assert!(density < 0.05, "observed density {density}");
     }
 }
 
@@ -137,7 +110,7 @@ fn computes_binomial_coefficients_on_real_count_slice() {
     let dp = dense(dat.layers.get("DP").expect("missing DP"));
     let ad = ad.slice(s![0..10, 0..10]).to_owned();
     let dp = dp.slice(s![0..10, 0..10]).to_owned();
-    let coeff = vireo_base::get_binom_coeff(&ad, &dp, 700.0);
+    let coeff = vireo_base::get_binom_coeff(&(&ad).into(), &(&dp).into(), 700.0).unwrap();
     assert!(!coeff.is_empty());
     assert!(coeff.iter().all(|v| v.is_finite()));
 }
@@ -168,7 +141,7 @@ print('coeff_max\t%.17g' % float(np.max(coeff) if coeff.size else 0.0))
     let dp = dense(dat.layers.get("DP").expect("missing DP"));
     let ad = ad.slice(s![0..100, 0..100]).to_owned();
     let dp = dp.slice(s![0..100, 0..100]).to_owned();
-    let coeff = vireo_base::get_binom_coeff(&ad, &dp, 700.0);
+    let coeff = vireo_base::get_binom_coeff(&(&ad).into(), &(&dp).into(), 700.0).unwrap();
 
     let py_len = probe_line(&py, "coeff_len\t").parse::<usize>().unwrap();
     let py_sum = probe_line(&py, "coeff_sum\t").parse::<f64>().unwrap();
@@ -264,8 +237,9 @@ fn loads_cells_vcf_sparse_and_materializes_read_layers() {
     .unwrap();
     let ad = dense.get("AD").unwrap();
     let dp = dense.get("DP").unwrap();
-    assert_eq!(ad.shape(), &[variants.len(), samples.len()]);
-    assert_eq!(dp.shape(), &[variants.len(), samples.len()]);
+    assert_eq!(ad.dim(), (variants.len(), samples.len()));
+    assert_eq!(dp.dim(), (variants.len(), samples.len()));
+    let (ad, dp) = (ad.to_dense(), dp.to_dense());
     assert!(dp.sum() >= ad.sum());
 }
 
@@ -499,7 +473,17 @@ fn fits_vireo_model_on_real_cellsnp_slice() {
         )
         .unwrap();
     model
-        .fit(&ad, &dp, 4, 1, Some(1e-2), 1, false, None, 1)
+        .fit(
+            &(&ad).into(),
+            &(&dp).into(),
+            4,
+            1,
+            Some(1e-2),
+            1,
+            false,
+            None,
+            1,
+        )
         .unwrap();
 
     let id_prob = &model.id_prob;
@@ -549,7 +533,9 @@ fn fits_binom_mixture_on_real_cellsnp_slice_without_pyvalue_updates() {
     let dp = dp.clone().slice(s![0..40, 0..30]).to_owned();
     let mut model = BinomMixtureVB::default();
     model.__init__(30, 40, 2, false, None, None, None).unwrap();
-    model.fit(&ad, &dp, 2, 5, Some(3), 0).unwrap();
+    model
+        .fit(&(&ad).into(), &(&dp).into(), 2, 5, Some(3), 0)
+        .unwrap();
     let id_prob = &model.id_prob;
     let elbo = &model.elbo_iters;
     assert_eq!(id_prob.shape(), &[30, 2]);
@@ -571,8 +557,8 @@ fn wraps_real_cellsnp_slice_and_writes_donor_outputs() {
     let dp = dp.slice(s![0..50, 0..24]).to_owned();
 
     let res = vireo_wrap::vireo_wrap(
-        &ad,
-        &dp,
+        &(&ad).into(),
+        &(&dp).into(),
         None,
         Some(2),
         true,
@@ -711,8 +697,8 @@ print('lb\t%.17g' % float(res['LB_doublet']))
         .to_owned();
     let gt = gt.slice(s![0..100, .., ..]).to_owned();
     let res = vireo_wrap::vireo_wrap(
-        &ad,
-        &dp,
+        &(&ad).into(),
+        &(&dp).into(),
         Some(&gt),
         Some(gt.shape()[1]),
         false,
@@ -783,7 +769,8 @@ fn scores_variant_elbo_gain_on_real_count_slice() {
     for i in 0..12 {
         id_prob[[i, i % 2]] = 1.0;
     }
-    let gain = variant_select::variant_ELBO_gain(&id_prob, &ad, &dp, 0.5).unwrap();
+    let gain =
+        variant_select::variant_ELBO_gain(&id_prob, &(&ad).into(), &(&dp).into(), 0.5).unwrap();
     assert_eq!(gain.len(), 20);
     assert!(gain.iter().all(|v| v.is_finite()));
     assert!(gain.iter().any(|v| *v > 0.0));
@@ -808,7 +795,17 @@ fn selects_donors_from_real_vireo_model_arrays_without_pyvalue() {
         )
         .unwrap();
     model
-        .fit(&ad, &dp, 4, 1, Some(1e-2), 1, false, None, 1)
+        .fit(
+            &(&ad).into(),
+            &(&dp).into(),
+            4,
+            1,
+            Some(1e-2),
+            1,
+            false,
+            None,
+            1,
+        )
         .unwrap();
     let gt_prob = model.gt_prob.clone();
     let id_prob = model.id_prob.clone();
@@ -835,7 +832,17 @@ fn computes_beta_entropy_from_real_vireo_theta_arrays_without_pyvalue() {
         )
         .unwrap();
     model
-        .fit(&ad, &dp, 4, 1, Some(1e-2), 1, false, None, 1)
+        .fit(
+            &(&ad).into(),
+            &(&dp).into(),
+            4,
+            1,
+            Some(1e-2),
+            1,
+            false,
+            None,
+            1,
+        )
         .unwrap();
     let theta_s1 = model.theta_s1().expect("expected theta_s1");
     let theta_s2 = model.theta_s2().expect("expected theta_s2");
@@ -976,8 +983,8 @@ fn wraps_real_cellsnp_slice_with_ambient_outputs() {
     let dp = dp.slice(s![0..40, 0..6]).to_owned();
 
     let res = vireo_wrap::vireo_wrap(
-        &ad,
-        &dp,
+        &(&ad).into(),
+        &(&dp).into(),
         None,
         Some(2),
         true,
@@ -1023,12 +1030,26 @@ fn ambient_prediction_is_stable_with_multiple_workers() {
         ],
     )
     .unwrap();
-    let serial =
-        vireo_doublet::predit_ambient(&gt_prob, &beta_mu, &id_prob, &ad, &dp, 1, Some(0.0))
-            .unwrap();
-    let parallel =
-        vireo_doublet::predit_ambient(&gt_prob, &beta_mu, &id_prob, &ad, &dp, 4, Some(0.0))
-            .unwrap();
+    let serial = vireo_doublet::predit_ambient(
+        &gt_prob,
+        &beta_mu,
+        &id_prob,
+        &(&ad).into(),
+        &(&dp).into(),
+        1,
+        Some(0.0),
+    )
+    .unwrap();
+    let parallel = vireo_doublet::predit_ambient(
+        &gt_prob,
+        &beta_mu,
+        &id_prob,
+        &(&ad).into(),
+        &(&dp).into(),
+        4,
+        Some(0.0),
+    )
+    .unwrap();
     assert_eq!(serial, parallel);
 }
 
@@ -1097,8 +1118,8 @@ print('llr\t%s' % ','.join('%.17g' % x for x in llr.reshape(-1)))
         &beta_mu,
         &beta_sum,
         Some(&id_prior),
-        &ad,
-        &dp,
+        &(&ad).into(),
+        &(&dp).into(),
         false,
         false,
         Some(0.0),
@@ -1361,6 +1382,22 @@ fn runs_high_level_fit_api_with_vartrix_and_cell_range() {
     assert_eq!(result.cell_names.len(), 1);
     assert_eq!(result.result.id_prob.nrows(), 1);
     assert_eq!(result.n_vars.len(), 1);
+}
+
+#[test]
+fn runs_high_level_fit_with_one_allelic_ratio_per_variant() {
+    let result = fit("vireo/data/cellSNP_mat")
+        .infer_donors(2)
+        .ase_mode(true)
+        .n_init(2)
+        .cell_range(0, 100)
+        .no_plot(true)
+        .seed(1)
+        .run()
+        .unwrap();
+    let n_var = result.result.gt_prob.shape()[0];
+    assert_eq!(result.result.theta_mean.dim(), (n_var, 3));
+    assert!(result.result.theta_mean.iter().all(|x| x.is_finite()));
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use crate::vireo_snp::utils::count_matrix::{AlleleCounts, CountMatrix};
 use crate::vireo_snp::utils::vireo_base;
 use ndarray::Array2;
 use rand::rngs::StdRng;
@@ -163,17 +164,17 @@ impl BinomMixtureVB {
     /// `E_theta[P(AD | DP, theta, Z)]` as an `n_cell` x `n_donor` matrix.
     ///
     /// Returns `None` if `ad` and `dp` do not have matching shapes.
-    pub fn get_E_logLik(&self, ad: &Array2<f64>, dp: &Array2<f64>) -> Option<Array2<f64>> {
-        if ad.raw_dim() != dp.raw_dim() {
-            return None;
-        }
-        let bd = dp - ad;
+    pub fn get_E_logLik(&self, ad: &CountMatrix, dp: &CountMatrix) -> Option<Array2<f64>> {
+        self.get_E_logLik_counts(&AlleleCounts::new(ad, dp)?)
+    }
+
+    fn get_E_logLik_counts(&self, counts: &AlleleCounts) -> Option<Array2<f64>> {
         let theta_s1 = self.theta_s1()?;
         let theta_s2 = self.theta_s2()?;
         let dig1 = theta_s1.mapv(digamma);
         let dig2 = theta_s2.mapv(digamma);
         let digsum = (&theta_s1 + &theta_s2).mapv(digamma);
-        Some(ad.t().dot(&dig1) + bd.t().dot(&dig2) - dp.t().dot(&digsum))
+        counts.cell_sums(&(dig1 - &digsum), &(dig2 - &digsum))
     }
 
     /// Coordinate-ascent update of the theta posterior parameters.
@@ -181,13 +182,14 @@ impl BinomMixtureVB {
     /// Updates `beta_mu` in place, and `beta_sum` as well unless
     /// `fix_beta_sum` is set. Returns `None` when `ad` and `dp` have
     /// mismatched shapes.
-    pub fn update_theta_size(&mut self, ad: &Array2<f64>, dp: &Array2<f64>) -> Option<()> {
-        if ad.raw_dim() != dp.raw_dim() {
-            return None;
-        }
-        let bd = dp - ad;
-        let theta_s1 = ad.dot(&self.id_prob) + &self.theta_s1_prior;
-        let theta_s2 = bd.dot(&self.id_prob) + &self.theta_s2_prior;
+    pub fn update_theta_size(&mut self, ad: &CountMatrix, dp: &CountMatrix) -> Option<()> {
+        self.update_theta_size_counts(&AlleleCounts::new(ad, dp)?)
+    }
+
+    fn update_theta_size_counts(&mut self, counts: &AlleleCounts) -> Option<()> {
+        let (ad_sum, dp_sum) = counts.dot_id_prob(&self.id_prob)?;
+        let theta_s2 = dp_sum - &ad_sum + &self.theta_s2_prior;
+        let theta_s1 = ad_sum + &self.theta_s1_prior;
         self.beta_mu = &theta_s1 / (&theta_s1 + &theta_s2);
         if !self.fix_beta_sum {
             self.beta_sum = theta_s1 + theta_s2;
@@ -248,10 +250,9 @@ impl BinomMixtureVB {
     /// `max_iter` times, exiting early after `min_iter` iterations once the
     /// ELBO improvement falls below `epsilon_conv`. The per-iteration ELBO
     /// values are appended to `self.elbo_iters`.
-    pub fn _fit_BV(
+    fn _fit_BV(
         &mut self,
-        ad: &Array2<f64>,
-        dp: &Array2<f64>,
+        counts: &AlleleCounts,
         max_iter: usize,
         min_iter: usize,
         epsilon_conv: f64,
@@ -260,8 +261,8 @@ impl BinomMixtureVB {
         let mut elbo = vec![0.0; max_iter];
         let mut last = 0usize;
         for it in 0..max_iter {
-            self.update_theta_size(ad, dp)?;
-            let log_lik_id = self.get_E_logLik(ad, dp)?;
+            self.update_theta_size_counts(counts)?;
+            let log_lik_id = self.get_E_logLik_counts(counts)?;
             self.update_ID_prob(&log_lik_id)?;
             elbo[it] = self.get_ELBO(&log_lik_id)?;
             last = it;
@@ -296,17 +297,16 @@ impl BinomMixtureVB {
     ///   `random_seed + i`.
     pub fn fit(
         &mut self,
-        ad_arr: &Array2<f64>,
-        dp_arr: &Array2<f64>,
+        ad_arr: &CountMatrix,
+        dp_arr: &CountMatrix,
         n_init: usize,
         max_iter: usize,
         max_iter_pre: Option<usize>,
         random_seed: u64,
     ) -> Option<()> {
         let max_iter_pre_use = max_iter_pre.unwrap_or(100);
-        let binom_coeff = vireo_base::get_binom_coeff(ad_arr, dp_arr, 700.0)
-            .iter()
-            .sum::<f64>();
+        let counts = AlleleCounts::new(ad_arr, dp_arr)?;
+        let binom_coeff = vireo_base::log_binom_coeffs(&counts, 700.0).sum::<f64>();
         let mut elbo_inits = Vec::new();
         let mut best: Option<BestBinomMixture> = None;
         for i in 0..n_init {
@@ -315,7 +315,7 @@ impl BinomMixtureVB {
             let beta_sum_init = self.beta_sum_init.clone();
             let id_prob_init = self.id_prob_init.clone();
             self.set_initial(beta_mu_init, beta_sum_init, id_prob_init)?;
-            self._fit_BV(ad_arr, dp_arr, max_iter_pre_use, 20, 1e-2, true)?;
+            self._fit_BV(&counts, max_iter_pre_use, 20, 1e-2, true)?;
             let last_elbo = *self.elbo_iters.last().unwrap_or(&f64::NEG_INFINITY);
             elbo_inits.push(last_elbo);
             if i == 0
@@ -338,7 +338,7 @@ impl BinomMixtureVB {
             self.set_initial(Some(mu), Some(sum), Some(id))?;
             self.elbo_iters = elbo_iters;
         }
-        self._fit_BV(ad_arr, dp_arr, max_iter, 20, 1e-2, true)?;
+        self._fit_BV(&counts, max_iter, 20, 1e-2, true)?;
         for v in &mut self.elbo_iters {
             *v += binom_coeff;
         }

@@ -2,6 +2,7 @@
 //!
 //! Port of `vireoSNP/utils/vcf_utils.py` by Yuanhua Huang (24/06/2019).
 
+use crate::vireo_snp::utils::count_matrix::CountMatrix;
 use crate::vireo_snp::utils::vireo_base;
 use flate2::read::MultiGzDecoder;
 use ndarray::{Array2, Array3};
@@ -865,8 +866,8 @@ pub fn write_VCF_to_hdf5(vcf_dat: &VcfData, out_file: &str) -> Option<()> {
     Some(())
 }
 
-/// Materialise sparse `GenoINFO` entries (e.g. `AD`, `DP`) into dense
-/// sample-by-variant matrices of `f64`.
+/// Convert sparse `GenoINFO` entries (e.g. `AD`, `DP`) into variant-by-cell
+/// count matrices.
 ///
 /// For each requested key the comma-separated value is split and `axes[i]`
 /// (Python-style; negative indices count from the end) selects which
@@ -875,7 +876,7 @@ pub fn read_sparse_GeneINFO(
     geno_info: &VcfGenoInfo,
     keys: Option<&[String]>,
     axes: Option<&[i64]>,
-) -> Option<BTreeMap<String, Array2<f64>>> {
+) -> Option<BTreeMap<String, CountMatrix>> {
     let keys = keys
         .map(|x| x.to_vec())
         .unwrap_or_else(|| vec!["AD".to_string(), "DP".to_string()]);
@@ -900,7 +901,7 @@ pub fn read_sparse_GeneINFO(
             Some(v) => v,
             _ => return None,
         };
-        let mut mat = ndarray::Array2::<f64>::zeros((shape.1, shape.0));
+        let mut entries = Vec::with_capacity(values.len());
         for row in 0..shape.1 {
             let start = indptr[row] as usize;
             let end = indptr[row + 1] as usize;
@@ -913,15 +914,17 @@ pub fn read_sparse_GeneINFO(
                 } else {
                     axis as usize
                 };
-                mat[[row, col]] = parts
+                let count = parts
                     .get(idx)
                     .copied()
                     .unwrap_or("0")
                     .parse::<f64>()
                     .unwrap_or(0.0);
+                entries.push((row as u32, col as u32, count));
             }
         }
-        rv.insert(key.clone(), mat);
+        let counts = CountMatrix::from_entries(shape.1, shape.0, entries)?;
+        rv.insert(key.clone(), counts);
     }
     Some(rv)
 }
@@ -947,6 +950,8 @@ pub fn GenoINFO_maker(
     let mut gt_prob = gt_prob.clone();
     gt_prob.mapv_inplace(|v| v.max(1e-10));
     let labels = ["0/0", "1/0", "1/1"];
+    // Through an integer, since -0.0 would become "-0". Halves go to even, as in NumPy.
+    let integer = |x: f64| (x.round_ties_even() as i64).to_string();
     let mut gt = Vec::new();
     let mut pl = Vec::new();
     let mut ad = Vec::new();
@@ -966,12 +971,12 @@ pub fn GenoINFO_maker(
             gt_row.push(labels[best].to_string());
             pl_row.push(
                 (0..gt_prob.shape()[2])
-                    .map(|g| (-10.0 * gt_prob[[i, j, g]].log10()).round().to_string())
+                    .map(|g| integer(-10.0 * gt_prob[[i, j, g]].log10()))
                     .collect::<Vec<_>>()
                     .join(","),
             );
-            ad_row.push(ad_reads[[i, j]].round().to_string());
-            dp_row.push(dp_reads[[i, j]].round().to_string());
+            ad_row.push(integer(ad_reads[[i, j]]));
+            dp_row.push(integer(dp_reads[[i, j]]));
         }
         gt.push(gt_row);
         pl.push(pl_row);
@@ -1427,4 +1432,20 @@ pub fn snp_gene_match(
         flag_list.push(flag);
     }
     Some((gene_list, flag_list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GenoINFO_maker;
+    use ndarray::array;
+
+    #[test]
+    fn genotype_fields_are_plain_integers() {
+        let gt_prob = array![[[0.0, 1.0, 0.0]]];
+        let info = GenoINFO_maker(&gt_prob, &array![[2.5]], &array![[3.5]]).unwrap();
+        assert_eq!(info["GT"][0][0], "1/0");
+        assert_eq!(info["PL"][0][0], "100,0,100");
+        assert_eq!(info["AD"][0][0], "2");
+        assert_eq!(info["DP"][0][0], "4");
+    }
 }

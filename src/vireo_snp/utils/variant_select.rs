@@ -1,4 +1,5 @@
-use ndarray::{Array1, Array2, Axis};
+use crate::vireo_snp::utils::count_matrix::{AlleleCounts, CountMatrix};
+use ndarray::{Array1, Array2};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use statrs::function::gamma::digamma;
@@ -108,17 +109,15 @@ pub fn variant_select(
 /// input shapes are inconsistent.
 pub fn variant_ELBO_gain(
     id_prob: &Array2<f64>,
-    ad: &Array2<f64>,
-    dp: &Array2<f64>,
+    ad: &CountMatrix,
+    dp: &CountMatrix,
     pseudocount: f64,
 ) -> Option<Array1<f64>> {
-    if ad.raw_dim() != dp.raw_dim() || ad.ncols() != id_prob.nrows() {
-        return None;
-    }
-    let bd = dp - ad;
-    let s1_m2 = ad.dot(id_prob) + pseudocount;
-    let s2_m2 = bd.dot(id_prob) + pseudocount;
-    let ss_m2 = dp.dot(id_prob) + pseudocount * 2.0;
+    let counts = AlleleCounts::new(ad, dp)?;
+    let (ad_sum, dp_sum) = counts.dot_id_prob(id_prob)?;
+    let s2_m2 = &dp_sum - &ad_sum + pseudocount;
+    let s1_m2 = ad_sum + pseudocount;
+    let ss_m2 = dp_sum + pseudocount * 2.0;
     let mut elbo2 = Array1::<f64>::zeros(s1_m2.nrows());
     for i in 0..s1_m2.nrows() {
         let row: Vec<f64> = (0..s1_m2.ncols())
@@ -130,14 +129,15 @@ pub fn variant_ELBO_gain(
         let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         elbo2[i] = max + row.iter().map(|v| (v - max).exp()).sum::<f64>().ln();
     }
-    let s1_m1 = ad.sum_axis(Axis(1)).insert_axis(Axis(1)) + pseudocount;
-    let s2_m1 = bd.sum_axis(Axis(1)).insert_axis(Axis(1)) + pseudocount;
-    let ss_m1 = dp.sum_axis(Axis(1)).insert_axis(Axis(1)) + pseudocount * 2.0;
-    let mut elbo1 = Array1::<f64>::zeros(s1_m1.nrows());
-    for i in 0..s1_m1.nrows() {
-        let v = s1_m1[[i, 0]] * digamma(s1_m1[[i, 0]]) + s2_m1[[i, 0]] * digamma(s2_m1[[i, 0]])
-            - ss_m1[[i, 0]] * digamma(ss_m1[[i, 0]]);
-        elbo1[i] = v;
+    let mut elbo1 = Array1::<f64>::zeros(elbo2.len());
+    for (elbo, (ad, dp)) in elbo1
+        .iter_mut()
+        .zip(ad.row_sums().into_iter().zip(dp.row_sums()))
+    {
+        let s1 = ad + pseudocount;
+        let s2 = dp - ad + pseudocount;
+        let ss = dp + pseudocount * 2.0;
+        *elbo = s1 * digamma(s1) + s2 * digamma(s2) - ss * digamma(ss);
     }
     Some(&elbo2 - &elbo1)
 }
