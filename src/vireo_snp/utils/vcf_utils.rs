@@ -991,17 +991,25 @@ pub fn GenoINFO_maker(
 /// Existing `##FORMAT` lines for any of `geno_tags` are dropped from the
 /// header and replaced with standard descriptions for `GT`, `AD`, `DP`,
 /// and `PL`. Fixed columns are written followed by one `FORMAT` column
-/// per sample. If `out_file` ends in `.gz` the resulting file is compressed
-/// with the `gzip` command.
+/// per sample. The file is gzip-compressed if `out_file` ends in `.gz`.
 pub fn write_VCF(out_file: &str, vcf_dat: &VcfData, geno_tags: Option<&[String]>) -> Option<()> {
     let geno_tags = geno_tags
         .map(|x| x.to_vec())
         .unwrap_or_else(|| vec!["GT".into(), "AD".into(), "DP".into(), "PL".into()]);
-    let out_file_use = out_file.strip_suffix(".gz").unwrap_or(out_file).to_string();
-    let mut f = match File::create(&out_file_use) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
+    let file = std::io::BufWriter::new(File::create(out_file).ok()?);
+    if out_file.ends_with(".gz") {
+        let mut f = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        write_VCF_to(&mut f, vcf_dat, geno_tags)?;
+        f.finish().ok()?.flush().ok()
+    } else {
+        let mut f = file;
+        write_VCF_to(&mut f, vcf_dat, geno_tags)?;
+        f.flush().ok()
+    }
+}
+
+/// Write the text of a VCF file to `f`; see [`write_VCF`].
+fn write_VCF_to(f: &mut impl Write, vcf_dat: &VcfData, geno_tags: Vec<String>) -> Option<()> {
     for line in &vcf_dat.comments {
         let mut tag_found = false;
         if line.starts_with("##FORMAT=<ID=") {
@@ -1082,18 +1090,6 @@ pub fn write_VCF(out_file: &str, vcf_dat: &VcfData, geno_tags: Option<&[String]>
             }
         }
         if writeln!(f, "{}", line.join("\t")).is_err() {
-            return None;
-        }
-    }
-    drop(f);
-    if out_file.ends_with(".gz") {
-        let gzip_ok = std::process::Command::new("gzip")
-            .arg("-f")
-            .arg(&out_file_use)
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        if !gzip_ok {
             return None;
         }
     }

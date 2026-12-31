@@ -2,20 +2,16 @@
 //!
 //! Ported from the original Python implementation by Yuanhua Huang (2019-06-15).
 
+#[cfg(feature = "cli")]
+use crate::cli_args;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use std::collections::BTreeSet;
 #[cfg(feature = "cli")]
-use std::env;
-#[cfg(feature = "cli")]
 use std::fs;
 use std::fs::File;
 use std::io::Write;
-#[cfg(feature = "cli")]
-use std::io::{BufRead, BufReader};
-#[cfg(feature = "cli")]
-use std::process::Command;
 
 /// Identity callback used as a placeholder progress reporter.
 ///
@@ -176,168 +172,99 @@ pub fn merge_bams(
     None
 }
 
-/// CLI entry point for the synthetic-pool tool.
+/// Command-line logic of the synthetic-pool tool.
 ///
-/// Parses command-line options (sam files, barcode files, region VCF, output
-/// directory, doublet rate, sampling parameters, ...), loads and optionally
-/// down-samples the input barcodes, pools them, then either merges the BAMs or
-/// fetches reads at the variant positions, and finally sorts and indexes the
-/// resulting BAM via `samtools`. Returns `None` on any argument or I/O error.
+/// Loads the barcodes of every sample, optionally down-samples them, and pools
+/// them into `barcodes_pool.tsv` and `cell_info.tsv`. Unlike the original it
+/// does not write the pooled BAM file, and says so. Returns a message for the
+/// user on any argument, input or output error.
 #[cfg(feature = "cli")]
-pub fn main() -> Option<()> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() <= 1 {
-        return None;
-    }
+pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut sam_files = None;
     let mut barcodes_files = None;
     let mut region_file = None;
     let mut noregion_file = false;
     let mut doublet_rate = None;
     let mut out_dir = None;
-    let mut shuffle = false;
-    let mut test_val = -1;
     let mut n_cell = None;
     let mut minor_sample = 1.0;
     let mut random_seed = None;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--samFiles" | "-s" => {
-                i += 1;
-                sam_files = args.get(i).cloned();
-            }
-            "--barcodeFiles" | "-b" => {
-                i += 1;
-                barcodes_files = args.get(i).cloned();
-            }
-            "--regionFile" | "-r" => {
-                i += 1;
-                region_file = args.get(i).cloned();
-            }
+            "--samFiles" | "-s" => sam_files = Some(cli_args::value(args, &mut i)?),
+            "--barcodeFiles" | "-b" => barcodes_files = Some(cli_args::value(args, &mut i)?),
+            "--regionFile" | "-r" => region_file = Some(cli_args::value(args, &mut i)?),
             "--noregionFile" => noregion_file = true,
-            "--doubletRate" | "-d" => {
-                i += 1;
-                doublet_rate = args.get(i).and_then(|v| v.parse::<f64>().ok()).or(None);
+            "--doubletRate" | "-d" => doublet_rate = Some(cli_args::parsed(args, &mut i)?),
+            "--outDir" | "-o" => out_dir = Some(cli_args::value(args, &mut i)?),
+            "--nCELL" => n_cell = Some(cli_args::parsed::<usize>(args, &mut i)?),
+            "--minorSAMPLE" => minor_sample = cli_args::parsed(args, &mut i)?,
+            "--randomSEED" => random_seed = Some(cli_args::parsed::<u64>(args, &mut i)?),
+            // These only affect how the BAM file is made.
+            "--nproc" | "-p" | "--test" => {
+                cli_args::value(args, &mut i)?;
             }
-            "--outDir" | "-o" => {
-                i += 1;
-                out_dir = args.get(i).cloned();
-            }
-            "--nproc" | "-p" => i += 1,
-            "--shuffle" => shuffle = true,
-            "--test" => {
-                i += 1;
-                test_val = args
-                    .get(i)
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(-1);
-            }
-            "--nCELL" => {
-                i += 1;
-                n_cell = args.get(i).and_then(|v| v.parse::<i64>().ok());
-            }
-            "--minorSAMPLE" => {
-                i += 1;
-                minor_sample = args
-                    .get(i)
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(1.0);
-            }
-            "--randomSEED" => {
-                i += 1;
-                random_seed = args.get(i).and_then(|v| v.parse::<u64>().ok());
-            }
-            _ => {}
+            "--shuffle" => {}
+            other => return Err(format!("unknown option {other}")),
         }
         i += 1;
     }
     if noregion_file && region_file.is_some() {
-        return None;
+        return Err("--regionFile (-r) and --noregionFile are mutually exclusive".to_string());
     }
-    let out_dir = out_dir?;
-    if fs::create_dir_all(&out_dir).is_err() {
-        return None;
+    let out_dir = out_dir.ok_or("need --outDir for output files")?;
+    let sam_files = sam_files.ok_or("need --samFiles")?;
+    let barcodes_files = barcodes_files.ok_or("need --barcodeFiles")?;
+    if sam_files.split(',').count() != barcodes_files.split(',').count() {
+        return Err("the numbers of barcode files and sam files differ".to_string());
     }
-    let sam_list: Vec<String> = match sam_files {
-        Some(v) => v.split(',').map(|s| s.to_string()).collect(),
-        None => return None,
-    };
-    let barcode_files: Vec<String> = match barcodes_files {
-        Some(v) => v.split(',').map(|s| s.to_string()).collect(),
-        None => return None,
-    };
-    if barcode_files.len() != sam_list.len() {
-        return None;
-    }
+    fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {out_dir}: {e}"))?;
     let mut barcodes_in = Vec::new();
-    for path in barcode_files {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(_) => return None,
-        };
+    for path in barcodes_files.split(',') {
+        let text = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         barcodes_in.push(
-            BufReader::new(file)
-                .lines()
-                .map_while(Result::ok)
+            text.lines()
+                .map(|line| line.trim_end().to_string())
                 .collect::<Vec<_>>(),
         );
     }
-    let barcodes_in = if let Some(n_cell) = n_cell {
-        sample_barcodes(barcodes_in, n_cell as usize, minor_sample, random_seed)?
-    } else {
-        barcodes_in
-    };
-    let barcodes_out = pool_barcodes(&barcodes_in, &out_dir, doublet_rate, true, random_seed)?;
-    if noregion_file {
-        merge_bams(
-            &sam_list,
-            &format!("{out_dir}/pooled.bam"),
-            &barcodes_in,
-            Some(&barcodes_out),
-            "CB",
-        );
-    } else {
-        let region_file = region_file?;
-        let vcf =
-            crate::vireo_snp::utils::vcf_utils::load_VCF(&region_file, false, false, true, None)?;
-        let mut chroms = match vcf.fixed_info.get("CHROM") {
-            Some(v) => v.clone(),
-            _ => return None,
-        };
-        let mut positions: Vec<i64> = match vcf.fixed_info.get("POS") {
-            Some(v) => v.iter().filter_map(|x| x.parse().ok()).collect(),
-            _ => return None,
-        };
-        if shuffle {
-            let mut pairs: Vec<(String, i64)> = chroms.into_iter().zip(positions).collect();
-            pairs.shuffle(&mut StdRng::seed_from_u64(random_seed.unwrap_or_default()));
-            let (c, p): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-            chroms = c;
-            positions = p;
-        }
-        fetch_reads(
-            &sam_list,
-            &chroms,
-            &positions,
-            &format!("{out_dir}/pooled.bam"),
-            &barcodes_in,
-            Some(&barcodes_out),
-            "CB",
-            test_val,
-        );
+    if let Some(n_cell) = n_cell {
+        barcodes_in = sample_barcodes(barcodes_in, n_cell, minor_sample, random_seed)
+            .ok_or_else(|| format!("a sample has fewer than {n_cell} barcodes"))?;
     }
-    let _ = Command::new("samtools")
-        .args([
-            "sort",
-            &format!("{out_dir}/pooled.bam"),
-            "-o",
-            &format!("{out_dir}/pooled.sorted.bam"),
-        ])
-        .status();
-    let _ = Command::new("samtools")
-        .args(["index", &format!("{out_dir}/pooled.sorted.bam")])
-        .status();
-    let _ = fs::remove_file(format!("{out_dir}/pooled.bam"));
-    Some(())
+    pool_barcodes(&barcodes_in, &out_dir, doublet_rate, true, random_seed).ok_or_else(|| {
+        format!("failed to pool the barcodes into {out_dir} (the doublet rate must be 0 to 1)")
+    })?;
+    eprintln!(
+        "Warning: this version does not write pooled.sorted.bam, \
+         only barcodes_pool.tsv and cell_info.tsv."
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+const USAGE: &str = "\
+Usage: synth_pool [options]
+
+Pools cell barcodes of several samples, with synthetic doublets. Writes
+barcodes_pool.tsv and cell_info.tsv; unlike the original, no pooled BAM file.
+
+  -s, --samFiles LIST      input BAM or SAM files, comma separated
+  -b, --barcodeFiles LIST  input barcode files, comma separated
+  -o, --outDir DIR         directory for output files
+  -d, --doubletRate RATE   doublet rate [default: n/100000]
+      --nCELL N            number of cells in each sample
+      --minorSAMPLE RATIO  ratio size of minor sample [default: 1.0]
+      --randomSEED N       random seed
+  -h, --help               show this help
+
+Accepted, but only relevant for the BAM file:
+  -r, --regionFile, --noregionFile, -p, --nproc, --shuffle, --test";
+
+/// Command-line entry point of `synth_pool`. Ends the process with a non-zero
+/// status when no arguments were given or the run fails.
+#[cfg(feature = "cli")]
+pub fn main() {
+    cli_args::run_program("synth_pool", USAGE, run_cli);
 }

@@ -4,6 +4,8 @@ use crate::vireo_snp::utils::vireo_base;
 use crate::vireo_snp::utils::vireo_doublet;
 use crate::vireo_snp::utils::vireo_model::Vireo;
 use ndarray::{Array2, Array3};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -43,7 +45,7 @@ pub fn _model_fit(
 
 /// Reshape a `(n_variant, n_donor, n_gt)` tensor into a 2-D matrix of shape
 /// `(n_variant * n_gt, n_donor)` for matching purposes.
-fn flatten_gt_by_donor(gt: &Array3<f64>) -> Array2<f64> {
+pub(crate) fn flatten_gt_by_donor(gt: &Array3<f64>) -> Array2<f64> {
     let mut out = Array2::<f64>::zeros((gt.shape()[0] * gt.shape()[2], gt.shape()[1]));
     for v in 0..gt.shape()[0] {
         for d in 0..gt.shape()[1] {
@@ -81,10 +83,9 @@ fn reorder_id_donors(id_prob: &Array2<f64>, donors: &[usize]) -> Array2<f64> {
 
 /// Build and fit one initialisation of the Vireo model.
 ///
-/// The RNG seed is derived from `random_seed` and the initialisation index
-/// `im` so that each initialisation explores a different starting point.
+/// Each initialisation gets its own `seed`, so that it explores a different
+/// starting point.
 fn fit_initial_model(
-    im: usize,
     ad_arr: &Array2<f64>,
     dp_arr: &Array2<f64>,
     gt_prior_use: Option<&Array3<f64>>,
@@ -95,10 +96,10 @@ fn fit_initial_model(
     fix_beta_sum_bool: bool,
     max_iter_init_usize: usize,
     delay_fit_theta_usize: usize,
-    random_seed: u64,
+    seed: u64,
 ) -> Option<Vireo> {
     let mut model = Vireo::default();
-    model.set_rng_seed(random_seed.wrapping_add(im as u64));
+    model.set_rng_seed(seed);
     let gt_init = gt_prior_use.cloned();
     model.__init__(
         ad_arr.ncols(),
@@ -168,6 +169,9 @@ pub fn vireo_wrap(
     if !learn_gt_bool && n_init > 1 {
         n_init = 1;
     }
+    if n_donor_base == 0 || n_init == 0 {
+        return None;
+    }
     let mut n_donor_use = n_donor_base + n_extra_donor;
     let gt_prior_use: Option<Array3<f64>> = if let Some(gt) = gt_prior_arr {
         if n_donor_use <= gt.shape()[1] {
@@ -179,14 +183,16 @@ pub fn vireo_wrap(
     } else {
         None
     };
-    let random_seed = random_seed.unwrap_or(0);
+    // One seed per model. Drawing them keeps the starts of different values of
+    // `random_seed` apart; `random_seed + im` would share nearly all of them.
+    let mut seed_rng = StdRng::seed_from_u64(random_seed.unwrap_or(0));
+    let seeds: Vec<u64> = (0..n_init + 2).map(|_| seed_rng.gen()).collect();
     #[cfg(feature = "parallel")]
     let mut models: Vec<Vireo> = if nproc > 1 && n_init > 1 {
         (0..n_init)
             .into_par_iter()
             .map(|im| {
                 fit_initial_model(
-                    im,
                     ad_arr,
                     dp_arr,
                     gt_prior_use.as_ref(),
@@ -197,7 +203,7 @@ pub fn vireo_wrap(
                     fix_beta_sum_bool,
                     max_iter_init_usize,
                     delay_fit_theta_usize,
-                    random_seed,
+                    seeds[im],
                 )
             })
             .collect::<Option<Vec<_>>>()?
@@ -205,7 +211,6 @@ pub fn vireo_wrap(
         (0..n_init)
             .map(|im| {
                 fit_initial_model(
-                    im,
                     ad_arr,
                     dp_arr,
                     gt_prior_use.as_ref(),
@@ -216,7 +221,7 @@ pub fn vireo_wrap(
                     fix_beta_sum_bool,
                     max_iter_init_usize,
                     delay_fit_theta_usize,
-                    random_seed,
+                    seeds[im],
                 )
             })
             .collect::<Option<Vec<_>>>()?
@@ -225,7 +230,6 @@ pub fn vireo_wrap(
     let mut models: Vec<Vireo> = (0..n_init)
         .map(|im| {
             fit_initial_model(
-                im,
                 ad_arr,
                 dp_arr,
                 gt_prior_use.as_ref(),
@@ -236,7 +240,7 @@ pub fn vireo_wrap(
                 fix_beta_sum_bool,
                 max_iter_init_usize,
                 delay_fit_theta_usize,
-                random_seed,
+                seeds[im],
             )
         })
         .collect::<Option<Vec<_>>>()?;
@@ -244,12 +248,7 @@ pub fn vireo_wrap(
         .iter()
         .map(|m| *m.elbo_.last().unwrap_or(&f64::NEG_INFINITY))
         .collect();
-    let best_idx = elbo_all
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+    let best_idx = vireo_base::argmax(elbo_all.iter().copied());
     let mut model = models.remove(best_idx);
     if n_extra_donor == 0 {
         model.fit(ad_arr, dp_arr, 200, 5, None, 0, false, None, 1)?;
@@ -259,7 +258,7 @@ pub fn vireo_wrap(
         let id_prob =
             vireo_base::donor_select(&gt_prob, &id_prob_arr, n_donor_base, extra_donor_mode_str)?;
         let mut next = Vireo::default();
-        next.set_rng_seed(random_seed.wrapping_add(n_init as u64));
+        next.set_rng_seed(seeds[n_init]);
         let beta_mu = Some(model.beta_mu.clone());
         let beta_sum = Some(model.beta_sum.clone());
         let id_prob = Some(id_prob);
@@ -303,7 +302,7 @@ pub fn vireo_wrap(
             donor_idx.truncate(n_donor_base);
             let gt_prior_use = subset_gt_donors(gt_prior, &donor_idx);
             let mut next = Vireo::default();
-            next.set_rng_seed(random_seed.wrapping_add(n_init as u64 + 1));
+            next.set_rng_seed(seeds[n_init + 1]);
             next.__init__(
                 ad_arr.ncols(),
                 ad_arr.nrows(),
@@ -337,7 +336,7 @@ pub fn vireo_wrap(
             gt_prior_use = subset_gt_donors(&gt_prior_use, &idx_order);
             let id_prob_use = reorder_id_donors(&model.id_prob, &idx_order);
             let mut next = Vireo::default();
-            next.set_rng_seed(random_seed.wrapping_add(n_init as u64 + 1));
+            next.set_rng_seed(seeds[n_init + 1]);
             next.__init__(
                 ad_arr.ncols(),
                 ad_arr.nrows(),
@@ -369,7 +368,12 @@ pub fn vireo_wrap(
             true,
             None,
         ) {
-            Some((doublet, singlet, llr)) => (doublet, singlet, llr),
+            Some((doublet, singlet, llr)) => {
+                // Estimate the genotypes again without the doublet cells.
+                model.id_prob = singlet.clone();
+                model.update_GT_prob(ad_arr, dp_arr)?;
+                (doublet, singlet, llr)
+            }
             _ => return None,
         }
     } else {

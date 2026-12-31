@@ -277,15 +277,15 @@ fn save_heat_matrix(
     Some(())
 }
 
-/// Returns the portable default output format for genotype-distance plots.
+/// Returns the portable default output format for plots.
 #[cfg(not(feature = "plotting-pdf"))]
-fn gt_distance_format() -> &'static str {
+pub(crate) fn default_plot_format() -> &'static str {
     "svg"
 }
 
 /// Returns the PDF output format when PDF plotting support is explicitly enabled.
 #[cfg(feature = "plotting-pdf")]
-fn gt_distance_format() -> &'static str {
+pub(crate) fn default_plot_format() -> &'static str {
     "pdf"
 }
 
@@ -403,7 +403,7 @@ pub fn plot_GT(
     save_heat_matrix(
         &format!(
             "{out_dir}/fig_GT_distance_estimated.{}",
-            gt_distance_format()
+            default_plot_format()
         ),
         &diff_mat,
         Some(donor_names),
@@ -438,7 +438,7 @@ pub fn plot_GT(
             }
         }
         save_heat_matrix(
-            &format!("{out_dir}/fig_GT_distance_input.{}", gt_distance_format()),
+            &format!("{out_dir}/fig_GT_distance_input.{}", default_plot_format()),
             &diff_mat,
             Some(donor_names),
             Some(donor_names_in),

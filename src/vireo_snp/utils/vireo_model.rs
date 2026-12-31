@@ -2,6 +2,7 @@
 //!
 //! The prior can be set via [`Vireo::set_prior`] before fitting the model.
 
+use crate::vireo_snp::utils::sparse_counts::SparseCounts;
 use crate::vireo_snp::utils::vireo_base;
 use ndarray::{Array2, Array3, Axis};
 use rand::rngs::StdRng;
@@ -249,13 +250,13 @@ impl Vireo {
     ///
     /// `ad` carries alternative-allele counts and `dp` total depths; they must share shape.
     pub fn update_theta_size(&mut self, ad: &Array2<f64>, dp: &Array2<f64>) -> Option<()> {
-        if ad.raw_dim() != dp.raw_dim() {
-            return None;
-        }
-        let id_prob = self.id_prob.clone();
-        let gt_prob = self.gt_prob.clone();
-        let s1_gt = ad.dot(&id_prob);
-        let s2_gt = (dp - ad).dot(&id_prob);
+        self.update_theta_size_sparse(&SparseCounts::new(ad, dp)?)
+    }
+
+    fn update_theta_size_sparse(&mut self, counts: &SparseCounts) -> Option<()> {
+        let gt_prob = &self.gt_prob;
+        let (s1_gt, ss_gt) = counts.dot_id_prob(&self.id_prob)?;
+        let s2_gt = &ss_gt - &s1_gt;
         let mut theta_s1 = self.theta_s1_prior.clone();
         let mut theta_s2 = self.theta_s2_prior.clone();
         let ase = self.ase_mode;
@@ -295,30 +296,18 @@ impl Vireo {
     ///
     /// Returns the per-cell, per-donor log-likelihood matrix used in the update.
     pub fn update_ID_prob(&mut self, ad: &Array2<f64>, dp: &Array2<f64>) -> Option<Array2<f64>> {
-        if ad.raw_dim() != dp.raw_dim() {
-            return None;
-        }
-        let bd = dp - ad;
-        let gt_prob = self.gt_prob.clone();
-        let d1 = self.digamma1_()?;
-        let d2 = self.digamma2_()?;
-        let ds = self.digammas_()?;
-        let mut log_lik = Array2::<f64>::zeros((ad.ncols(), gt_prob.shape()[1]));
-        for g in 0..gt_prob.shape()[2] {
-            let mut weighted1 = Array2::<f64>::zeros((gt_prob.shape()[0], gt_prob.shape()[1]));
-            let mut weighted2 = weighted1.clone();
-            let mut weighteds = weighted1.clone();
-            for v in 0..gt_prob.shape()[0] {
-                let theta_row = if d1.shape()[0] == 1 { 0 } else { v };
-                for d in 0..gt_prob.shape()[1] {
-                    weighted1[[v, d]] = gt_prob[[v, d, g]] * d1[[theta_row, 0, g]];
-                    weighted2[[v, d]] = gt_prob[[v, d, g]] * d2[[theta_row, 0, g]];
-                    weighteds[[v, d]] = gt_prob[[v, d, g]] * ds[[theta_row, 0, g]];
-                }
-            }
-            log_lik =
-                log_lik + ad.t().dot(&weighted1) + bd.t().dot(&weighted2) - dp.t().dot(&weighteds);
-        }
+        self.update_ID_prob_sparse(&SparseCounts::new(ad, dp)?)
+    }
+
+    fn update_ID_prob_sparse(&mut self, counts: &SparseCounts) -> Option<Array2<f64>> {
+        let theta_s1 = self.theta_s1()?;
+        let theta_s2 = self.theta_s2()?;
+        let log_lik = counts.cell_log_lik(
+            &self.gt_prob,
+            &theta_s1.mapv(digamma),
+            &theta_s2.mapv(digamma),
+            &(&theta_s1 + &theta_s2).mapv(digamma),
+        )?;
         let log_lik_prior = &log_lik + &self.id_prior.mapv(f64::ln);
         let amplified = vireo_base::loglik_amplify(&log_lik_prior, None)?;
         self.id_prob = vireo_base::normalize(&amplified.mapv(f64::exp), None)?;
@@ -327,13 +316,12 @@ impl Vireo {
 
     /// Coordinate-ascent update for the per-variant per-donor genotype probability `gt_prob`.
     pub fn update_GT_prob(&mut self, ad: &Array2<f64>, dp: &Array2<f64>) -> Option<()> {
-        if ad.raw_dim() != dp.raw_dim() {
-            return None;
-        }
-        let id_prob = self.id_prob.clone();
-        let gt_prior = self.gt_prior.clone();
-        let s1_gt = ad.dot(&id_prob);
-        let ss_gt = dp.dot(&id_prob);
+        self.update_GT_prob_sparse(&SparseCounts::new(ad, dp)?)
+    }
+
+    fn update_GT_prob_sparse(&mut self, counts: &SparseCounts) -> Option<()> {
+        let gt_prior = &self.gt_prior;
+        let (s1_gt, ss_gt) = counts.dot_id_prob(&self.id_prob)?;
         let s2_gt = &ss_gt - &s1_gt;
         let d1 = self.digamma1_()?;
         let d2 = self.digamma2_()?;
@@ -414,16 +402,17 @@ impl Vireo {
         delay_fit_theta: usize,
         _verbose: bool,
     ) -> Option<Vec<f64>> {
+        let counts = SparseCounts::new(ad, dp)?;
         let mut elbo = vec![0.0; max_iter];
         let mut last = 0usize;
         for it in 0..max_iter {
             if self.learn_theta && it >= delay_fit_theta {
-                self.update_theta_size(ad, dp)?;
+                self.update_theta_size_sparse(&counts)?;
             }
             if self.learn_gt {
-                self.update_GT_prob(ad, dp)?;
+                self.update_GT_prob_sparse(&counts)?;
             }
-            let log_lik_id = self.update_ID_prob(ad, dp)?;
+            let log_lik_id = self.update_ID_prob_sparse(&counts)?;
             elbo[it] = self.get_ELBO(&log_lik_id)?;
             last = it;
             if it > min_iter

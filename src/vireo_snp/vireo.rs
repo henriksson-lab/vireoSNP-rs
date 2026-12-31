@@ -9,15 +9,12 @@
 use crate::vireo_snp::plot::base_plot;
 use crate::vireo_snp::utils::io_utils;
 use crate::vireo_snp::utils::vcf_utils;
+use crate::vireo_snp::utils::vireo_base;
 use crate::vireo_snp::utils::vireo_wrap::{self, VireoWrapResult};
 use ndarray::{s, Axis};
-#[cfg(feature = "cli")]
-use std::env;
 use std::fmt;
 use std::fs;
 use std::path::Path;
-#[cfg(feature = "cli")]
-use std::process;
 
 /// Identity pass-through used as a placeholder hook for progress reporting,
 /// mirroring the Python `show_progress` helper.
@@ -50,8 +47,18 @@ pub enum VireoError {
     DonorVcfOutputFailed(String),
     FitFailed,
     OutputFailed(String),
+    /// The cell data holds no variants.
+    NoVariants,
+    /// Donors were given, but the cell data does not say which variants it has.
+    MissingVariantInfo,
+    /// No variant is in both the cell data and the donor VCF.
+    NoMatchingVariants,
+    PlotFailed(String),
     CliMissingValue(String),
-    CliInvalidValue { option: String, value: String },
+    CliInvalidValue {
+        option: String,
+        value: String,
+    },
     CliUnknownOption(String),
 }
 
@@ -78,7 +85,10 @@ impl fmt::Display for VireoError {
             VireoError::ReadDonorVcfFailed(path) => write!(f, "failed to read donor VCF {path}"),
             VireoError::VariantMatchFailed => write!(f, "failed to match cell and donor variants"),
             VireoError::MissingGenotypeTag(tag) => {
-                write!(f, "donor VCF is missing genotype tag {tag}")
+                write!(
+                    f,
+                    "donor VCF is missing genotype tag {tag}; try another tag, e.g. GT"
+                )
             }
             VireoError::ParseDonorGenotypeFailed(tag) => {
                 write!(f, "failed to parse donor genotype tag {tag}")
@@ -94,6 +104,15 @@ impl fmt::Display for VireoError {
             }
             VireoError::FitFailed => write!(f, "vireo fit failed"),
             VireoError::OutputFailed(path) => write!(f, "failed to write vireo outputs to {path}"),
+            VireoError::NoVariants => write!(f, "cell data does not contain any variants"),
+            VireoError::MissingVariantInfo => write!(
+                f,
+                "no variant information is loaded; give base.vcf.gz as the fourth vartrix file"
+            ),
+            VireoError::NoMatchingVariants => {
+                write!(f, "no matching variants between cell data and donor VCF")
+            }
+            VireoError::PlotFailed(path) => write!(f, "failed to write plots to {path}"),
             VireoError::CliMissingValue(option) => {
                 write!(f, "missing value for command-line option {option}")
             }
@@ -519,17 +538,37 @@ impl VireoSnpBuilder {
         if let Some((start, end)) = self.cell_range {
             subset_cell_range(&mut cell_dat, start, end)?;
         }
+        let n_var = match cell_dat.layers.get("AD") {
+            Some(io_utils::CountMatrix::Dense(v)) => v.nrows(),
+            Some(io_utils::CountMatrix::DenseU32(v)) => v.nrows(),
+            Some(io_utils::CountMatrix::SparseCsc { nrows, .. }) => *nrows,
+            None => return Err(VireoError::MissingLayer("AD")),
+        };
+        if n_var == 0 {
+            return Err(VireoError::NoVariants);
+        }
         let mut donor_gpb = None;
         let mut donor_names_in = None;
-        let donor_names;
+        let mut donor_names;
         let mut learn_gt = true;
         if let Some(donor_file) = self.donor_file {
+            if cell_dat.variants.is_empty() {
+                return Err(VireoError::MissingVariantInfo);
+            }
             let geno_tags = [self.geno_tag.clone()];
             let donor_vcf = vcf_utils::load_VCF(&donor_file, true, true, false, Some(&geno_tags))
                 .ok_or_else(|| VireoError::ReadDonorVcfFailed(donor_file.clone()))?;
+            // As the original: at least a tenth of the variants must have the tag.
+            let n_tagged = donor_vcf.n_snp_tagged.first().copied().unwrap_or(0);
+            if (n_tagged as f64) < 0.1 * donor_vcf.variants.len() as f64 {
+                return Err(VireoError::MissingGenotypeTag(self.geno_tag.clone()));
+            }
             let (cell_matched, donor_vcf) = io_utils::match_donor_VCF(cell_dat, donor_vcf)
                 .ok_or(VireoError::VariantMatchFailed)?;
             cell_dat = cell_matched;
+            if cell_dat.variants.is_empty() {
+                return Err(VireoError::NoMatchingVariants);
+            }
             let geno = match &donor_vcf.geno_info {
                 Some(m) => m
                     .string_matrices
@@ -573,13 +612,7 @@ impl VireoSnpBuilder {
             learn_gt = true;
         }
         let n_donor = self.n_donor.unwrap_or(donor_names.len() as i64);
-        let n_extra_donor = if learn_gt && self.n_extra_donor == 0 {
-            (n_donor as f64).sqrt().round() as i64
-        } else if learn_gt {
-            self.n_extra_donor
-        } else {
-            0
-        };
+        let n_extra_donor = if learn_gt { self.n_extra_donor } else { 0 };
         let n_init = if learn_gt { self.n_init } else { 1 };
         let ad_arr = match cell_dat.layers.get("AD") {
             Some(io_utils::CountMatrix::Dense(v)) => v.clone(),
@@ -647,6 +680,19 @@ impl VireoSnpBuilder {
             3,
         )
         .ok_or(VireoError::ModelFitFailed)?;
+        if let (Some(gpb), Some(names)) = (&donor_gpb, &donor_names_in) {
+            if (n_donor as usize) < gpb.shape()[1] {
+                // Name the donors that were found after the ones they match.
+                let (_, idx, _) = vireo_base::optimal_match(
+                    &vireo_wrap::flatten_gt_by_donor(&res.gt_prob),
+                    &vireo_wrap::flatten_gt_by_donor(gpb),
+                    Some(1),
+                    false,
+                )
+                .ok_or(VireoError::ModelFitFailed)?;
+                donor_names = idx.iter().map(|&i| names[i].clone()).collect();
+            }
+        }
         let cell_names = if cell_dat.samples.is_empty() {
             (0..dp_arr.ncols()).map(|i| format!("cell{i}")).collect()
         } else {
@@ -658,8 +704,19 @@ impl VireoSnpBuilder {
             {
                 return Err(VireoError::DonorOutputFailed(out_dir.clone()));
             }
-            if !self.no_plot {
-                let donor_gpb_for_plot = if learn_gt { donor_gpb.as_ref() } else { None };
+            if cfg!(feature = "plotting") && !self.no_plot && self.vartrix_data.is_none() {
+                // Plot only the variants with enough reads.
+                let covered: Vec<usize> = dp_arr
+                    .sum_axis(Axis(1))
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &depth)| depth > 3.0 * n_donor as f64)
+                    .map(|(i, _)| i)
+                    .collect();
+                let donor_gpb_for_plot = donor_gpb
+                    .as_ref()
+                    .filter(|_| learn_gt)
+                    .map(|gpb| gpb.select(Axis(0), &covered));
                 let donor_names_in_for_plot = if learn_gt {
                     donor_names_in.as_deref()
                 } else {
@@ -667,11 +724,12 @@ impl VireoSnpBuilder {
                 };
                 base_plot::plot_GT(
                     out_dir,
-                    &res.gt_prob,
+                    &res.gt_prob.select(Axis(0), &covered),
                     &donor_names,
-                    donor_gpb_for_plot,
+                    donor_gpb_for_plot.as_ref(),
                     donor_names_in_for_plot,
-                );
+                )
+                .ok_or_else(|| VireoError::PlotFailed(out_dir.clone()))?;
             }
         }
         if let Some(out_dir) = out_dir
@@ -768,6 +826,7 @@ where
 /// original Python `vireo` CLI (e.g. `--cellData`, `--nDonor`, `--outDir`).
 #[cfg(feature = "cli")]
 pub fn builder_from_cli_args(args: &[String]) -> Result<VireoSnpBuilder> {
+    let args = &crate::cli_args::split_equals(args)[..];
     let mut builder = VireoSnpBuilder::new().write_outputs(true);
     let mut i = 0;
     while i < args.len() {
@@ -857,20 +916,37 @@ pub fn run_cli(args: &[String]) -> Result<Option<VireoWrapResult>> {
         return Ok(None);
     }
     let builder = builder_from_cli_args(args)?;
-    Ok(builder.fit().map(|x| x.result))
+    Ok(Some(builder.run()?.result))
 }
 
-/// Command-line entry point: reads arguments from the process environment,
-/// runs the Vireo fit, and exits with status 2 on error. Mirrors the
-/// `main()` function in the original Python `vireo` script.
 #[cfg(feature = "cli")]
-pub fn main() -> Option<VireoWrapResult> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match run_cli(&args) {
-        Ok(result) => result,
-        Err(err) => {
-            eprintln!("{err}");
-            process::exit(2);
-        }
-    }
+const USAGE: &str = "\
+Usage: vireoSNP [options]
+
+  -c, --cellData PATH     cell genotype VCF, or cellSNP output folder
+  -N, --nDonor N          number of donors to demultiplex
+  -o, --outDir DIR        output directory [default: $cellFilePath/vireo]
+      --vartrixData LIST  alt.mtx,ref.mtx,barcodes.tsv[,SNPs.vcf.gz]
+  -d, --donorFile FILE    donor genotype VCF
+  -t, --genoTag TAG       donor genotype tag: GT, GP or PL [default: PL]
+      --noDoublet         do not check for doublets
+  -M, --nInit N           random initialisations when learning genotypes [default: 50]
+      --extraDonor N      extra donors in the first search [default: 0]
+      --extraDonorMode M  size or distance [default: distance]
+      --forceLearnGT      use the donor genotypes as prior only
+      --ASEmode           one allelic ratio per SNP
+      --noPlot            do not plot genotype distances
+      --randSeed N        seed for random initialisation
+      --cellRange A-B     range of cells to process, e.g. 0-10000 [default: all]
+      --callAmbientRNAs   detect ambient RNA in each cell (under development)
+  -p, --nproc N           more than 1: run in parallel [default: 1]
+  -h, --help              show this help";
+
+/// Command-line entry point of `vireoSNP`. Ends the process with a non-zero
+/// status when no arguments were given or the run fails.
+#[cfg(feature = "cli")]
+pub fn main() {
+    crate::cli_args::run_program("vireoSNP", USAGE, |args| {
+        run_cli(args).map(|_| ()).map_err(|err| err.to_string())
+    });
 }

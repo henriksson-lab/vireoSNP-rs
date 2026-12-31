@@ -6,15 +6,17 @@
 //! (optionally accompanied by a plot).
 
 #[cfg(feature = "cli")]
+use crate::cli_args;
+#[cfg(feature = "cli")]
 use crate::vireo_snp::plot::base_plot;
 #[cfg(feature = "cli")]
 use crate::vireo_snp::utils::variant_select;
 #[cfg(feature = "cli")]
 use crate::vireo_snp::utils::vcf_utils;
 #[cfg(feature = "cli")]
-use ndarray::Array2;
+use crate::vireo_snp::utils::vireo_base;
 #[cfg(feature = "cli")]
-use std::env;
+use ndarray::Array2;
 #[cfg(feature = "cli")]
 use std::fs::{self, File};
 #[cfg(feature = "cli")]
@@ -30,65 +32,39 @@ use std::path::Path;
 /// [`variant_select`](crate::vireo_snp::utils::variant_select::variant_select)
 /// and writes the resulting barcode table (and an optional plot) to disk.
 ///
-/// Returns `None` on any I/O, parsing, or argument error; `Some(())` on
-/// success.
+/// Returns a message for the user on any argument, input or output error.
 #[cfg(feature = "cli")]
-pub fn main() -> Option<()> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() <= 1 {
-        return None;
-    }
+pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut vcf_file = None;
     let mut out_file = None;
     let mut geno_tag = "GT".to_string();
     let mut no_homo_alt = false;
     let mut no_plot = false;
     let mut fig_size = (4.0, 2.0);
-    let mut fig_format = "png".to_string();
+    let mut fig_format = base_plot::default_plot_format().to_string();
     let mut rand_seed = None;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--vcfFile" | "-i" => {
-                i += 1;
-                vcf_file = args.get(i).cloned();
-            }
-            "--outFile" | "-o" => {
-                i += 1;
-                out_file = args.get(i).cloned();
-            }
-            "--genoTag" | "-t" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    geno_tag = v.clone();
-                }
-            }
+            "--vcfFile" | "-i" => vcf_file = Some(cli_args::value(args, &mut i)?),
+            "--outFile" | "-o" => out_file = Some(cli_args::value(args, &mut i)?),
+            "--genoTag" | "-t" => geno_tag = cli_args::value(args, &mut i)?,
             "--noHomoAlt" => no_homo_alt = true,
             "--noPlot" => no_plot = true,
             "--figSize" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    let parts: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
-                    if parts.len() == 2 {
-                        fig_size = (parts[0], parts[1]);
-                    }
-                }
+                let text = cli_args::value(args, &mut i)?;
+                fig_size = text
+                    .split_once(',')
+                    .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+                    .ok_or_else(|| format!("invalid value {text} for option --figSize"))?;
             }
-            "--figFormat" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    fig_format = v.clone();
-                }
-            }
-            "--randSeed" => {
-                i += 1;
-                rand_seed = args.get(i).and_then(|v| v.parse::<u64>().ok());
-            }
-            _ => {}
+            "--figFormat" => fig_format = cli_args::value(args, &mut i)?,
+            "--randSeed" => rand_seed = Some(cli_args::parsed::<u64>(args, &mut i)?),
+            other => return Err(format!("unknown option {other}")),
         }
         i += 1;
     }
-    let vcf_file = vcf_file?;
+    let vcf_file = vcf_file.ok_or("need genotype data in vcf file (--vcfFile)")?;
     let out_file = out_file.unwrap_or_else(|| {
         let parent = Path::new(&vcf_file)
             .parent()
@@ -96,19 +72,18 @@ pub fn main() -> Option<()> {
         parent.join("GTbarcode.tsv").to_string_lossy().into_owned()
     });
     if let Some(parent) = Path::new(&out_file).parent() {
-        if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
-            return None;
-        }
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let donor_vcf = vcf_utils::load_VCF(&vcf_file, true, true, false, None)?;
-    let geno = match &donor_vcf.geno_info {
-        Some(m) => match m.string_matrices.get(&geno_tag) {
-            Some(v) => v.clone(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let donor_gpb = vcf_utils::parse_donor_GPb(&geno, &geno_tag, 0.0)?;
+    let donor_vcf = vcf_utils::load_VCF(&vcf_file, true, true, false, None)
+        .ok_or_else(|| format!("failed to read VCF {vcf_file}"))?;
+    let geno = donor_vcf
+        .geno_info
+        .as_ref()
+        .and_then(|m| m.string_matrices.get(&geno_tag))
+        .ok_or_else(|| format!("no {geno_tag} tag in {vcf_file}; try another --genoTag"))?;
+    let donor_gpb = vcf_utils::parse_donor_GPb(geno, &geno_tag, 0.0)
+        .ok_or_else(|| format!("failed to parse genotype tag {geno_tag} in {vcf_file}"))?;
     let var_ids = donor_vcf.variants.clone();
     let sample_ids = donor_vcf.samples.clone();
     let info = donor_vcf
@@ -119,9 +94,7 @@ pub fn main() -> Option<()> {
     let mut gt_vals = Array2::<f64>::zeros((donor_gpb.shape()[0], donor_gpb.shape()[1]));
     for v in 0..donor_gpb.shape()[0] {
         for d in 0..donor_gpb.shape()[1] {
-            let best = (0..donor_gpb.shape()[2])
-                .max_by(|&a, &b| donor_gpb[[v, d, a]].total_cmp(&donor_gpb[[v, d, b]]))
-                .unwrap_or(0);
+            let best = vireo_base::argmax((0..donor_gpb.shape()[2]).map(|g| donor_gpb[[v, d, g]]));
             gt_vals[[v, d]] = best as f64;
         }
     }
@@ -153,28 +126,26 @@ pub fn main() -> Option<()> {
         gt_use.row_mut(new_i).assign(&gt_vals.row(old_i));
         var_use.push(var_ids[old_i].clone());
     }
+    if keep.is_empty() {
+        return Err("no variants left after filtering (DP > 20, OTH/DP < 0.05)".to_string());
+    }
     let seed = rand_seed.unwrap_or(0);
-    let (barcode_set, variant_set) =
-        match variant_select::variant_select(&gt_use, Some(&dp_values), seed) {
-            Some((_, barcode_set, variant_set)) => (barcode_set, variant_set),
-            None => return None,
-        };
-    let mut f = match File::create(&out_file) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
+    let (entropy, barcode_set, variant_set) =
+        variant_select::variant_select(&gt_use, Some(&dp_values), seed)
+            .ok_or("failed to select variants")?;
+    if entropy < (sample_ids.len() as f64).log2() - 1e-9 {
+        eprintln!("Warning: the variants can't distinguish all samples.");
+    }
+    let write_error = |e: std::io::Error| format!("cannot write {out_file}: {e}");
+    let mut f = File::create(&out_file).map_err(write_error)?;
     let mut header = vec!["variants".to_string()];
     header.extend(sample_ids.iter().cloned());
-    if writeln!(f, "{}", header.join("\t")).is_err() {
-        return None;
-    }
+    writeln!(f, "{}", header.join("\t")).map_err(write_error)?;
     for &i in &variant_set {
         let values: Vec<String> = gt_use.row(i).iter().map(|v| format!("{v:.0}")).collect();
-        if writeln!(f, "{}\t{}", var_use[i], values.join("\t")).is_err() {
-            return None;
-        }
+        writeln!(f, "{}\t{}", var_use[i], values.join("\t")).map_err(write_error)?;
     }
-    if !no_plot {
+    if cfg!(feature = "plotting") && !no_plot {
         let selected_vars: Vec<String> = variant_set.iter().map(|&i| var_use[i].clone()).collect();
         base_plot::save_minicode_plot(
             &out_file,
@@ -183,7 +154,29 @@ pub fn main() -> Option<()> {
             Some(&sample_ids),
             fig_size,
             &fig_format,
-        )?;
+        )
+        .ok_or_else(|| format!("failed to plot the barcode as {fig_format}"))?;
     }
-    Some(())
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+const USAGE: &str = "\
+Usage: GTbarcode [options]
+
+  -i, --vcfFile FILE    VCF file with the genotypes of the samples
+  -o, --outFile FILE    output file [default: $vcfFile/GTbarcode.tsv]
+  -t, --genoTag TAG     donor genotype tag: GT, GP or PL [default: GT]
+      --noHomoAlt       filter out variants with homozygous ALT
+      --noPlot          do not plot the barcode
+      --figSize W,H     size of the figure [default: 4,2]
+      --figFormat FMT   format of the figure: svg, or pdf if built with plotting-pdf
+      --randSeed N      seed for picking among equally good variants
+  -h, --help            show this help";
+
+/// Command-line entry point of `GTbarcode`. Ends the process with a non-zero
+/// status when no arguments were given or the run fails.
+#[cfg(feature = "cli")]
+pub fn main() {
+    cli_args::run_program("GTbarcode", USAGE, run_cli);
 }

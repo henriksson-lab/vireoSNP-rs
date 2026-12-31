@@ -1,5 +1,6 @@
 //! Doublet prediction routines for the Vireo SNP model.
 
+use crate::vireo_snp::utils::sparse_counts::SparseCounts;
 use crate::vireo_snp::utils::variant_select;
 use crate::vireo_snp::utils::vireo_base;
 use ndarray::{Array1, Array2, Array3};
@@ -7,6 +8,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use statrs::function::gamma::digamma;
 
 /// Predict doublets given a fitted Vireo model.
 ///
@@ -17,10 +19,8 @@ use rayon::prelude::*;
 ///   `(n_cell, n_donor)`; defaults to a uniform prior.
 /// * `ad` - Alternative-allele counts `(n_var, n_cell)`.
 /// * `dp` - Total depth counts (alt + ref) `(n_var, n_cell)`.
-/// * `_update_gt` - Whether to update `GT_prob` after removing doublets
-///   (currently unused in this port).
-/// * `_update_id` - Whether to update `ID_prob` after removing doublets
-///   (currently unused in this port).
+/// * `_update_gt`, `_update_id` - Unused: this function has no model to
+///   update. [`vireo_wrap`](super::vireo_wrap::vireo_wrap) does it instead.
 /// * `doublet_rate_prior` - Prior probability that a cell is a doublet;
 ///   defaults to `min(0.5, n_cell / 100000)`.
 ///
@@ -66,30 +66,14 @@ pub fn predict_doublet(
             id_prior_both[[i, n_donor + d]] = doublet_rate_prior / n_doublet_pair as f64;
         }
     }
-    let bd = dp - ad;
-    let mut log_lik_id = Array2::<f64>::zeros((ad.ncols(), gt_both.shape()[1]));
-    for g in 0..gt_both.shape()[2] {
-        let mut weighted1 = Array2::<f64>::zeros((gt_both.shape()[0], gt_both.shape()[1]));
-        let mut weighted2 = weighted1.clone();
-        let mut weighteds = weighted1.clone();
-        for v in 0..gt_both.shape()[0] {
-            let theta_row = if beta_mu_both.nrows() == 1 { 0 } else { v };
-            for d in 0..gt_both.shape()[1] {
-                weighted1[[v, d]] = gt_both[[v, d, g]]
-                    * statrs::function::gamma::digamma(
-                        beta_sum_both[[theta_row, g]] * beta_mu_both[[theta_row, g]],
-                    );
-                weighted2[[v, d]] = gt_both[[v, d, g]]
-                    * statrs::function::gamma::digamma(
-                        beta_sum_both[[theta_row, g]] * (1.0 - beta_mu_both[[theta_row, g]]),
-                    );
-                weighteds[[v, d]] = gt_both[[v, d, g]]
-                    * statrs::function::gamma::digamma(beta_sum_both[[theta_row, g]]);
-            }
-        }
-        log_lik_id =
-            log_lik_id + ad.t().dot(&weighted1) + bd.t().dot(&weighted2) - dp.t().dot(&weighteds);
-    }
+    let theta_s1 = &beta_sum_both * &beta_mu_both;
+    let theta_s2 = &beta_sum_both * &beta_mu_both.mapv(|v| 1.0 - v);
+    let log_lik_id = SparseCounts::new(ad, dp)?.cell_log_lik(
+        &gt_both,
+        &theta_s1.mapv(digamma),
+        &theta_s2.mapv(digamma),
+        &beta_sum_both.mapv(digamma),
+    )?;
     let mut log_lik_ratio = Vec::with_capacity(ad.ncols());
     for i in 0..ad.ncols() {
         let singlet = (0..n_donor)
@@ -307,12 +291,7 @@ pub fn _fit_EM_ambient(
         let min_p = 0.0;
         let mut psi_null =
             Array1::<f64>::from_elem(theta_mat.ncols(), min_p / (theta_mat.ncols() - 1) as f64);
-        let max_i = psi
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let max_i = vireo_base::argmax(psi.iter().copied());
         psi_null[max_i] = 1.0 - min_p;
         let theta_null = theta_mat.dot(&psi_null);
         *item = (0..ad.len())

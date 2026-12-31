@@ -35,6 +35,11 @@ fn dense(mat: &io_utils::CountMatrix) -> Array2<f64> {
     }
 }
 
+fn read_gz(path: &std::path::Path) -> String {
+    let file = std::fs::File::open(path).unwrap();
+    std::io::read_to_string(flate2::read::MultiGzDecoder::new(file)).unwrap()
+}
+
 fn run_python_probe(script: &str) -> Option<String> {
     let output = Command::new("python3")
         .arg("-c")
@@ -617,8 +622,8 @@ fn wraps_real_cellsnp_slice_and_writes_donor_outputs() {
     .unwrap();
 
     let donor_ids = std::fs::read_to_string(out_dir.join("donor_ids.tsv")).unwrap();
-    let prob_singlet = std::fs::read_to_string(out_dir.join("prob_singlet.tsv")).unwrap();
-    let prob_doublet = std::fs::read_to_string(out_dir.join("prob_doublet.tsv")).unwrap();
+    let prob_singlet = read_gz(&out_dir.join("prob_singlet.tsv.gz"));
+    let prob_doublet = read_gz(&out_dir.join("prob_doublet.tsv.gz"));
     assert!(donor_ids.starts_with(
         "cell\tdonor_id\tprob_max\tprob_doublet\tn_vars\tbest_singlet\tbest_doublet\tdoublet_logLikRatio\n"
     ));
@@ -1370,6 +1375,8 @@ fn runs_high_level_fit_with_donor_count_different_from_vcf() {
         .run()
         .unwrap();
     assert_eq!(fewer.result.gt_prob.shape()[1], 1);
+    // Fewer donors than in the VCF: they get the names of the matching donors.
+    assert!(fewer.donor_names[0].starts_with("MantonCB"));
     assert_eq!(fewer.result.id_prob.ncols(), 1);
 
     let extra = fit("vireo/data/cellSNP_mat")
@@ -1434,9 +1441,9 @@ fn vireo_snp_cli_nproc_parallel_matches_serial_outputs() {
         );
     }
 
-    for file in ["donor_ids.tsv", "prob_singlet.tsv", "summary.tsv"] {
-        let serial = std::fs::read_to_string(serial_dir.join(file)).unwrap();
-        let parallel = std::fs::read_to_string(parallel_dir.join(file)).unwrap();
+    for file in ["donor_ids.tsv", "prob_singlet.tsv.gz", "summary.tsv"] {
+        let serial = std::fs::read(serial_dir.join(file)).unwrap();
+        let parallel = std::fs::read(parallel_dir.join(file)).unwrap();
         assert_eq!(
             serial, parallel,
             "{file} differs between nproc=1 and nproc=2"
@@ -1471,4 +1478,46 @@ fn vireo_snp_cli_rejects_optparse_style_edge_cases() {
         vireo::builder_from_cli_args(&args),
         Err(VireoError::CliUnknownOption(option)) if option == "--unknown"
     ));
+}
+
+/// Every program must report problems on stderr and end with a non-zero status.
+#[cfg(feature = "cli")]
+#[test]
+fn programs_report_errors() {
+    let vireo = env!("CARGO_BIN_EXE_vireoSNP");
+    let barcode = env!("CARGO_BIN_EXE_GTbarcode");
+    let pool = env!("CARGO_BIN_EXE_synth_pool");
+    let run = |bin: &str, args: &[&str]| {
+        let out = Command::new(bin).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), err)
+    };
+    let dir = std::env::temp_dir().join(format!("vireo-rs-errors-{}", std::process::id()));
+    let dir = dir.to_str().unwrap();
+    for bin in [vireo, barcode, pool] {
+        assert_eq!(run(bin, &[]).0, Some(1));
+        assert_eq!(run(bin, &["--help"]).0, Some(0));
+        let (code, err) = run(bin, &["--noSuchOption"]);
+        assert_eq!(code, Some(1));
+        assert!(err.contains("--noSuchOption"), "{err}");
+    }
+    let (code, err) = run(vireo, &["--cellData=missing.vcf.gz", "-N", "2", "-o", dir]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("missing.vcf.gz"), "{err}");
+    let (code, err) = run(barcode, &["-i", "missing.vcf.gz", "-o", "x.tsv"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("missing.vcf.gz"), "{err}");
+    let args = [
+        "-s",
+        "a.bam",
+        "-b",
+        "missing.tsv",
+        "--noregionFile",
+        "-o",
+        dir,
+    ];
+    let (code, err) = run(pool, &args);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("missing.tsv"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
 }

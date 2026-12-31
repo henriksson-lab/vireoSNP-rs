@@ -1,9 +1,12 @@
 use crate::vireo_snp::utils::vcf_utils;
+use crate::vireo_snp::utils::vireo_base;
 use crate::vireo_snp::utils::vireo_wrap::VireoWrapResult;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use ndarray::Array2;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 /// Cell-level data parsed from cellSNP/VarTrix output: variants, VCF metadata,
@@ -609,10 +612,31 @@ pub fn read_vartrix(
     Some(cell_dat)
 }
 
+/// Format a number like C's `%.<digits>e`, e.g. `1.00e+00` (Rust gives `1.00e0`).
+fn format_exp(value: f64, digits: usize) -> String {
+    let text = format!("{value:.digits$e}");
+    match text.split_once('e') {
+        Some((mantissa, exponent)) => {
+            let (sign, exponent) = match exponent.strip_prefix('-') {
+                Some(e) => ('-', e),
+                None => ('+', exponent),
+            };
+            format!("{mantissa}e{sign}{exponent:0>2}")
+        }
+        None => text,
+    }
+}
+
+/// Create a gzip-compressed text file.
+fn create_gz(path: &str) -> std::io::Result<GzEncoder<BufWriter<File>>> {
+    let file = BufWriter::new(File::create(path)?);
+    Ok(GzEncoder::new(file, Compression::default()))
+}
+
 /// Write the results of donor identification into files under `out_dir`.
 ///
-/// Produces `_log.txt`, `summary.tsv`, `donor_ids.tsv`, `prob_singlet.tsv`,
-/// `prob_doublet.tsv`, and (when ambient RNA was estimated) `prop_ambient.tsv`.
+/// Produces `_log.txt`, `summary.tsv`, `donor_ids.tsv`,
+/// `prob_singlet.tsv.gz`, `prob_doublet.tsv.gz`, and (when ambient RNA was estimated) `prop_ambient.tsv`.
 /// Cells with `prob_max < 0.9` or fewer than 10 variants are labelled
 /// `unassigned`; cells with doublet probability `>= 0.9` are labelled `doublet`.
 pub fn write_donor_id(
@@ -626,7 +650,7 @@ pub fn write_donor_id(
     let doublet_prob = &res.doublet_prob;
     let doublet_llr = &res.doublet_llr;
     let lb_doublet = res.lb_doublet;
-    let theta_shapes = format!("{:?}", res.theta_shapes);
+    let theta_shapes = res.theta_shapes.to_string();
     let mut doublet_names = Vec::new();
     for i in 0..donor_names.len() {
         for j in (i + 1)..donor_names.len() {
@@ -639,16 +663,8 @@ pub fn write_donor_id(
     let mut prob_doublet_out = Vec::new();
     let mut donor_ids = Vec::new();
     for i in 0..id_prob.nrows() {
-        let best_s = (0..id_prob.ncols())
-            .max_by(|&a, &b| id_prob[[i, a]].total_cmp(&id_prob[[i, b]]))
-            .unwrap_or(0);
-        let best_d = if doublet_prob.ncols() > 0 {
-            (0..doublet_prob.ncols())
-                .max_by(|&a, &b| doublet_prob[[i, a]].total_cmp(&doublet_prob[[i, b]]))
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let best_s = vireo_base::argmax(id_prob.row(i).iter().copied());
+        let best_d = vireo_base::argmax(doublet_prob.row(i).iter().copied());
         let pmax = id_prob[[i, best_s]];
         let pdbl = if doublet_prob.ncols() > 0 {
             doublet_prob[[i, best_d]]
@@ -675,7 +691,7 @@ pub fn write_donor_id(
         Ok(f) => f,
         Err(_) => return None,
     };
-    if writeln!(f, "logLik: {:.3e}", lb_doublet).is_err()
+    if writeln!(f, "logLik: {}", format_exp(lb_doublet, 3)).is_err()
         || writeln!(f, "thetas: \n{}", theta_shapes).is_err()
     {
         return None;
@@ -716,11 +732,11 @@ pub fn write_donor_id(
     for i in 0..cell_names.len() {
         if writeln!(
             f,
-            "{}\t{}\t{:.2e}\t{:.2e}\t{:.0}\t{}\t{}\t{:.3}",
+            "{}\t{}\t{}\t{}\t{:.0}\t{}\t{}\t{:.3}",
             cell_names[i],
             donor_ids[i],
-            prob_max[i],
-            prob_doublet_out[i],
+            format_exp(prob_max[i], 2),
+            format_exp(prob_doublet_out[i], 2),
             n_vars.get(i).copied().unwrap_or(0.0),
             donor_singlet[i],
             donor_doublet[i],
@@ -731,7 +747,7 @@ pub fn write_donor_id(
             return None;
         }
     }
-    let mut f = match File::create(format!("{out_dir}/prob_singlet.tsv")) {
+    let mut f = match create_gz(&format!("{out_dir}/prob_singlet.tsv.gz")) {
         Ok(f) => f,
         Err(_) => return None,
     };
@@ -750,13 +766,14 @@ pub fn write_donor_id(
     }
     for i in 0..cell_names.len() {
         let vals: Vec<String> = (0..id_prob.ncols())
-            .map(|j| format!("{:.2e}", id_prob[[i, j]]))
+            .map(|j| format_exp(id_prob[[i, j]], 2))
             .collect();
         if writeln!(f, "{}\t{}", cell_names[i], vals.join("\t")).is_err() {
             return None;
         }
     }
-    let mut f = match File::create(format!("{out_dir}/prob_doublet.tsv")) {
+    f.finish().and_then(|mut w| w.flush()).ok()?;
+    let mut f = match create_gz(&format!("{out_dir}/prob_doublet.tsv.gz")) {
         Ok(f) => f,
         Err(_) => return None,
     };
@@ -775,12 +792,13 @@ pub fn write_donor_id(
     }
     for i in 0..cell_names.len() {
         let vals: Vec<String> = (0..doublet_prob.ncols())
-            .map(|j| format!("{:.2e}", doublet_prob[[i, j]]))
+            .map(|j| format_exp(doublet_prob[[i, j]], 2))
             .collect();
         if writeln!(f, "{}\t{}", cell_names[i], vals.join("\t")).is_err() {
             return None;
         }
     }
+    f.finish().and_then(|mut w| w.flush()).ok()?;
     if let Some(ambient) = &res.ambient_psi {
         let llr: Vec<f64> = res
             .psi_llratio
@@ -851,4 +869,17 @@ pub fn make_whitelists(donor_id_file: &str, out_prefix: &str) -> Option<()> {
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_exp;
+
+    #[test]
+    fn exponents_are_written_as_in_c() {
+        assert_eq!(format_exp(1.0, 2), "1.00e+00");
+        assert_eq!(format_exp(6.094e-8, 2), "6.09e-08");
+        assert_eq!(format_exp(-1.5e120, 3), "-1.500e+120");
+        assert_eq!(format_exp(0.0, 2), "0.00e+00");
+    }
 }

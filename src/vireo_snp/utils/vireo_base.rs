@@ -90,6 +90,18 @@ fn hungarian_minimize(cost: &Array2<f64>) -> (Vec<usize>, Vec<usize>) {
     (idx0, idx1)
 }
 
+/// Index of the largest value, the first one on ties (as NumPy's `argmax`).
+/// Returns 0 when there are no values.
+pub(crate) fn argmax(values: impl IntoIterator<Item = f64>) -> usize {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, v) in values.into_iter().enumerate() {
+        if best.is_none_or(|(_, b)| v.total_cmp(&b).is_gt()) {
+            best = Some((i, v));
+        }
+    }
+    best.map_or(0, |(i, _)| i)
+}
+
 /// Computes log binomial coefficients `log(C(dp, ad))` for entries where
 /// `dp > 0`, clipping each value to `max_val` and rounding to `f32` precision.
 ///
@@ -393,9 +405,7 @@ pub fn donor_select(
                 gt_diff[[i, j]] = total / count as f64;
             }
         }
-        donor_idx = vec![(0..donor_cnt.len())
-            .max_by(|&a, &b| donor_cnt[a].total_cmp(&donor_cnt[b]))
-            .unwrap_or(0)];
+        donor_idx = vec![argmax(donor_cnt.iter().copied())];
         while donor_idx.len() < donors {
             let mut best = None;
             for j in 0..donors {
@@ -425,4 +435,15 @@ pub fn donor_select(
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::argmax;
+
+    #[test]
+    fn argmax_takes_the_first_of_equal_values() {
+        assert_eq!(argmax([0.1, 0.4, 0.4, 0.2]), 1);
+        assert_eq!(argmax([]), 0);
+    }
 }

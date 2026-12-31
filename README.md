@@ -151,7 +151,7 @@ synth_pool \
   --outDir pooled
 ```
 
-`vireo_wrap` is not a separate command-line program. It is the library routine used by `vireoSNP` after input parsing. The current package mirrors the upstream entry points as separate binaries (`vireoSNP`, `GTbarcode`, and `synth_pool`); a single Rust binary with subcommands would also make sense, but would be a separate CLI design from the upstream-compatible names. The translated `synth_pool` command keeps the barcode-pooling workflow surface; upstream BAM rewriting/output is intentionally out of scope for this Rust translation.
+`vireo_wrap` is not a separate command-line program. It is the library routine used by `vireoSNP` after input parsing. The current package mirrors the upstream entry points as separate binaries (`vireoSNP`, `GTbarcode`, and `synth_pool`); a single Rust binary with subcommands would also make sense, but would be a separate CLI design from the upstream-compatible names. The translated `synth_pool` command writes the pooled barcode tables but no pooled BAM file: BAM output is intentionally out of scope for this Rust translation. Figures are written as SVG (or PDF with the `plotting-pdf` feature), not PNG.
 
 ## Benchmarks
 
