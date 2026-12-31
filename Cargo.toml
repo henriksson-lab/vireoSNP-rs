@@ -9,6 +9,7 @@ readme = "README.md"
 keywords = ["bioinformatics", "single-cell", "genomics", "demultiplexing", "vireo"]
 categories = ["science"]
 include = [
+    "/CHANGELOG.md",
     "/Cargo.toml",
     "/LICENSE",
     "/README.md",
