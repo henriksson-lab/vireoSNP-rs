@@ -9,7 +9,11 @@ use vireosnp_rs::vireo_snp::utils::{io_utils, vcf_utils, vireo_wrap};
 /// The first variants and cells of a matrix.
 fn corner(counts: &CountMatrix, n_var: usize, n_cell: usize) -> CountMatrix {
     let rows: Vec<usize> = (0..n_var).collect();
-    counts.select_rows(&rows).select_columns(0..n_cell).unwrap()
+    counts
+        .select_rows(&rows)
+        .unwrap()
+        .select_columns(0..n_cell)
+        .unwrap()
 }
 
 fn main() {
@@ -25,7 +29,8 @@ fn main() {
     let repeats: usize = env::var("BENCH_REPEATS")
         .ok()
         .and_then(|x| x.parse().ok())
-        .unwrap_or(10);
+        .unwrap_or(10)
+        .max(1);
     let fit_repeats = repeats.clamp(1, 5);
     let mut stdout = std::io::stdout();
 

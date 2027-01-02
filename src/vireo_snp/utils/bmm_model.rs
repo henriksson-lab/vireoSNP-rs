@@ -40,6 +40,24 @@ pub struct BinomMixtureVB {
 }
 
 impl BinomMixtureVB {
+    fn dimensions(&self) -> Option<()> {
+        vireo_base::check_shape(&[self.n_var, self.n_donor, 2])?;
+        vireo_base::check_shape(&[self.n_cell, self.n_donor])
+    }
+
+    fn validate(&self) -> Option<()> {
+        self.dimensions()?;
+        let theta = (self.n_var, self.n_donor);
+        let id = (self.n_cell, self.n_donor);
+        (self.id_prob.dim() == id
+            && self.id_prior.dim() == id
+            && self.theta_s1_prior.dim() == theta
+            && self.theta_s2_prior.dim() == theta
+            && self.beta_mu.dim() == theta
+            && self.beta_sum.dim() == theta)
+            .then_some(())
+    }
+
     /// Initialise the Vireo model.
     ///
     /// Multiple initializations are highly recommended to avoid local optima.
@@ -90,17 +108,19 @@ impl BinomMixtureVB {
         beta_sum_init: Option<Array2<f64>>,
         id_prob_init: Option<Array2<f64>>,
     ) -> Option<()> {
+        self.dimensions()?;
         let n_var = self.n_var;
         let n_cell = self.n_cell;
         let n_donor = self.n_donor;
         self.beta_mu = match beta_mu_init {
             None => Array2::from_elem((n_var, n_donor), 0.5),
-            Some(value) => value,
+            Some(value) => value.broadcast((n_var, n_donor))?.to_owned(),
         };
         self.beta_sum = match beta_sum_init {
             None => Array2::from_elem((self.beta_mu.shape()[0], self.beta_mu.shape()[1]), 30.0),
-            Some(value) => value,
+            Some(value) => value.broadcast((n_var, n_donor))?.to_owned(),
         };
+        vireo_base::validate_beta(&self.beta_mu, &self.beta_sum)?;
         self.id_prob = match id_prob_init {
             None => {
                 let mut rng = StdRng::seed_from_u64(self.rng_seed);
@@ -110,7 +130,7 @@ impl BinomMixtureVB {
                 }
                 vireo_base::normalize(&id, Some(1))?
             }
-            Some(x) => vireo_base::normalize(&x, Some(1))?,
+            Some(x) => vireo_base::normalize_weights(&x.broadcast((n_cell, n_donor))?)?,
         };
         self.elbo_iters.clear();
         Some(())
@@ -128,21 +148,23 @@ impl BinomMixtureVB {
         beta_mu_prior: Option<Array2<f64>>,
         beta_sum_prior: Option<Array2<f64>>,
     ) -> Option<()> {
+        self.dimensions()?;
         let n_var = self.n_var;
         let n_cell = self.n_cell;
         let n_donor = self.n_donor;
         let beta_mu_prior = match beta_mu_prior {
-            Some(x) => x,
+            Some(x) => x.broadcast((n_var, n_donor))?.to_owned(),
             None => Array2::from_elem((n_var, n_donor), 0.5),
         };
         let beta_sum_prior = match beta_sum_prior {
-            Some(x) => x,
+            Some(x) => x.broadcast((n_var, n_donor))?.to_owned(),
             None => Array2::from_elem(beta_mu_prior.raw_dim(), 2.0),
         };
+        vireo_base::validate_beta(&beta_mu_prior, &beta_sum_prior)?;
         self.theta_s1_prior = &beta_mu_prior * &beta_sum_prior;
         self.theta_s2_prior = (&beta_mu_prior * -1.0 + 1.0) * &beta_sum_prior;
         self.id_prior = match id_prior {
-            Some(x) => x,
+            Some(x) => vireo_base::normalize_weights(&x.broadcast((n_cell, n_donor))?)?,
             None => vireo_base::normalize(&Array2::ones((n_cell, n_donor)), Some(1))?,
         };
         Some(())
@@ -151,12 +173,14 @@ impl BinomMixtureVB {
     /// First beta concentration parameter of the theta posterior
     /// (`beta_mu * beta_sum`).
     pub fn theta_s1(&self) -> Option<Array2<f64>> {
+        vireo_base::validate_beta(&self.beta_mu, &self.beta_sum)?;
         Some(&self.beta_mu * &self.beta_sum)
     }
 
     /// Second beta concentration parameter of the theta posterior
     /// (`(1 - beta_mu) * beta_sum`).
     pub fn theta_s2(&self) -> Option<Array2<f64>> {
+        vireo_base::validate_beta(&self.beta_mu, &self.beta_sum)?;
         Some((&self.beta_mu * -1.0 + 1.0) * &self.beta_sum)
     }
 
@@ -169,6 +193,10 @@ impl BinomMixtureVB {
     }
 
     fn get_E_logLik_counts(&self, counts: &AlleleCounts) -> Option<Array2<f64>> {
+        self.validate()?;
+        if counts.n_var() != self.n_var || counts.n_cell() != self.n_cell {
+            return None;
+        }
         let theta_s1 = self.theta_s1()?;
         let theta_s2 = self.theta_s2()?;
         let dig1 = theta_s1.mapv(digamma);
@@ -187,6 +215,10 @@ impl BinomMixtureVB {
     }
 
     fn update_theta_size_counts(&mut self, counts: &AlleleCounts) -> Option<()> {
+        self.validate()?;
+        if counts.n_var() != self.n_var || counts.n_cell() != self.n_cell {
+            return None;
+        }
         let (ad_sum, dp_sum) = counts.dot_id_prob(&self.id_prob)?;
         let theta_s2 = dp_sum - &ad_sum + &self.theta_s2_prior;
         let theta_s1 = ad_sum + &self.theta_s1_prior;
@@ -194,12 +226,16 @@ impl BinomMixtureVB {
         if !self.fix_beta_sum {
             self.beta_sum = theta_s1 + theta_s2;
         }
-        Some(())
+        vireo_base::validate_beta(&self.beta_mu, &self.beta_sum)
     }
 
     /// Coordinate-ascent update of the cell-to-donor assignment probability
     /// `id_prob` from a precomputed expected log-likelihood matrix.
     pub fn update_ID_prob(&mut self, log_lik: &Array2<f64>) -> Option<()> {
+        self.validate()?;
+        if log_lik.dim() != self.id_prob.dim() {
+            return None;
+        }
         let log_lik_prior = log_lik + &self.id_prior.mapv(f64::ln);
         let amplified = vireo_base::loglik_amplify(&log_lik_prior, Some(1))?;
         self.id_prob = vireo_base::normalize(&amplified.mapv(f64::exp), Some(1))?;
@@ -214,13 +250,15 @@ impl BinomMixtureVB {
     /// * `log_lik` - `n_cell` x `n_donor` matrix, the expected log-likelihood
     ///   produced by [`BinomMixtureVB::get_E_logLik`].
     pub fn get_ELBO(&self, log_lik: &Array2<f64>) -> Option<f64> {
-        let lb_p = (log_lik * &self.id_prob).sum();
-        let mut kl_id = 0.0;
-        for (p, q) in self.id_prob.iter().zip(self.id_prior.iter()) {
-            if *p > 0.0 && *q > 0.0 {
-                kl_id += p * (p / q).ln();
-            }
+        self.validate()?;
+        if log_lik.dim() != self.id_prob.dim() {
+            return None;
         }
+        let lb_p = (log_lik * &self.id_prob).sum();
+        let kl_id = vireo_base::categorical_kl(
+            self.id_prob.iter(),
+            self.id_prior.broadcast(self.id_prob.raw_dim())?.iter(),
+        )?;
         let theta_s1 = self.theta_s1()?;
         let theta_s2 = self.theta_s2()?;
         let mut x = Array2::<f64>::zeros((theta_s1.len(), 2));
@@ -237,11 +275,9 @@ impl BinomMixtureVB {
             xp[[i, 0]] = *pa;
             xp[[i, 1]] = *pb;
         }
-        let kl_theta = match vireo_base::beta_entropy(&x, Some(&xp), None) {
-            Some(v) => v.sum(),
-            None => return None,
-        };
-        Some(lb_p - kl_id - kl_theta)
+        let kl_theta = vireo_base::beta_entropy(&x, Some(&xp), None)?.sum();
+        let bound = lb_p - kl_id - kl_theta;
+        bound.is_finite().then_some(bound)
     }
 
     /// Fit the Vireo model with coordinate-ascent variational inference.
@@ -258,14 +294,12 @@ impl BinomMixtureVB {
         epsilon_conv: f64,
         _verbose: bool,
     ) -> Option<()> {
-        let mut elbo = vec![0.0; max_iter];
-        let mut last = 0usize;
+        let mut elbo = Vec::new();
         for it in 0..max_iter {
             self.update_theta_size_counts(counts)?;
             let log_lik_id = self.get_E_logLik_counts(counts)?;
             self.update_ID_prob(&log_lik_id)?;
-            elbo[it] = self.get_ELBO(&log_lik_id)?;
-            last = it;
+            elbo.push(self.get_ELBO(&log_lik_id)?);
             if it > min_iter
                 && elbo[it] - elbo[it - 1] >= -1e-6
                 && elbo[it] - elbo[it - 1] < epsilon_conv
@@ -273,7 +307,7 @@ impl BinomMixtureVB {
                 break;
             }
         }
-        self.elbo_iters.extend_from_slice(&elbo[..=last]);
+        self.elbo_iters.extend(elbo);
         Some(())
     }
 
@@ -305,6 +339,10 @@ impl BinomMixtureVB {
         random_seed: u64,
     ) -> Option<()> {
         let max_iter_pre_use = max_iter_pre.unwrap_or(100);
+        if max_iter_pre_use == 0 || max_iter == 0 {
+            return None;
+        }
+        vireo_base::check_shape(&[n_init])?;
         let counts = AlleleCounts::new(ad_arr, dp_arr)?;
         let binom_coeff = vireo_base::log_binom_coeffs(&counts, 700.0).sum::<f64>();
         let mut elbo_inits = Vec::new();
@@ -344,5 +382,23 @@ impl BinomMixtureVB {
         }
         self.elbo_inits = elbo_inits.into_iter().map(|v| v + binom_coeff).collect();
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mixture_rejects_mismatches_and_keeps_each_bound() {
+        let mut m = BinomMixtureVB::default();
+        m.__init__(2, 3, 2, false, None, None, None).unwrap();
+        let ad = CountMatrix::from(&Array2::ones((3, 2)));
+        assert!(m.fit(&ad, &ad, 1, 1, Some(0), 0).is_none());
+        assert!(m.fit(&ad, &ad, 1, 0, Some(1), 0).is_none());
+        assert!(m.update_ID_prob(&Array2::zeros((3, 2))).is_none());
+        m.fit(&ad, &ad, 1, 1, Some(1), 0).unwrap();
+        assert_eq!(m.elbo_iters.len(), 2);
+        m.theta_s1_prior = Array2::zeros((4, 2));
+        assert!(m.update_theta_size(&ad, &ad).is_none());
     }
 }

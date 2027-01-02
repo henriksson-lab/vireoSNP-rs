@@ -1,35 +1,45 @@
 name: Build
 
-on:
-  push:
-    branches: ["main"]
-  pull_request:
-  workflow_dispatch:
+on: [push]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --no-self-update
-
-      - name: Select Rust
-        run: rustup default stable
-
-      - name: Build
-        run: cargo build --all-targets --features cli
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: single-cell-genetics/vireo
+          ref: fca4f2c0c724e1964e7fbaad118ebd49319fbbc7
+          path: vireo
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+        if: runner.os == 'Linux'
+      - run: cargo check --all-targets --features cli
+      - run: cargo test --features cli --lib
+      - uses: actions/setup-python@v6
+        if: runner.os == 'Linux'
+        with:
+          python-version: '3.12'
+      - name: Check real fixtures and Python parity
+        if: runner.os == 'Linux'
+        env:
+          VIREO_REQUIRE_PYTHON: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        run: |
+          python3 -m pip install numpy==2.4.2 scipy==1.15.2
+          cargo test --features cli --test real_fixtures
+          cargo test --no-default-features --lib
+          cargo test --doc
+          cargo clippy --all-targets --features cli -- -D warnings

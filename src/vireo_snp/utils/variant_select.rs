@@ -44,14 +44,17 @@ pub fn barcode_entropy(x: &[String], y: Option<&[String]>) -> Option<(f64, Vec<S
 ///
 /// # Returns
 /// `Some((final_entropy, barcode_set, variant_indices))` or `None` if
-/// `var_count` has the wrong length.
+/// the matrix is empty, the categories are non-finite, or the counts are invalid.
 pub fn variant_select(
     gt: &Array2<f64>,
     var_count: Option<&[f64]>,
     rand_seed: u64,
 ) -> Option<(f64, Vec<String>, Vec<usize>)> {
+    if gt.is_empty() || !gt.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     if let Some(counts) = var_count {
-        if counts.len() != gt.nrows() {
+        if counts.len() != gt.nrows() || counts.iter().any(|v| !v.is_finite() || *v < 0.) {
             return None;
         }
     }
@@ -61,19 +64,18 @@ pub fn variant_select(
     let mut variant_set = Vec::new();
     let mut barcode_set = vec!["#".to_string(); k];
     let mut entropy_all = vec![0.0; gt.nrows()];
-    let mut barcode_all = vec![barcode_set.clone(); gt.nrows()];
+
     loop {
-        for i in 0..gt.nrows() {
+        for (i, slot) in entropy_all.iter_mut().enumerate() {
             let y: Vec<String> = gt.row(i).iter().map(|v| v.to_string()).collect();
-            let (entropy, barcode) = barcode_entropy(&barcode_set, Some(&y))?;
-            entropy_all[i] = entropy;
-            barcode_all[i] = barcode;
+            let (entropy, _) = barcode_entropy(&barcode_set, Some(&y))?;
+            *slot = entropy;
         }
         let max_entropy = entropy_all
             .iter()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
-        if max_entropy == entropy_now {
+        if max_entropy <= entropy_now {
             break;
         }
         let mut idx: Vec<usize> = entropy_all
@@ -89,7 +91,9 @@ pub fn variant_select(
         }
         let idx_use = idx[rng.gen_range(0..idx.len())];
         variant_set.push(idx_use);
-        barcode_set = barcode_all[idx_use].clone();
+        for (code, value) in barcode_set.iter_mut().zip(gt.row(idx_use)) {
+            code.push_str(&value.to_string());
+        }
         entropy_now = entropy_all[idx_use];
     }
     Some((entropy_now, barcode_set, variant_set))
@@ -113,6 +117,13 @@ pub fn variant_ELBO_gain(
     dp: &CountMatrix,
     pseudocount: f64,
 ) -> Option<Array1<f64>> {
+    if id_prob.is_empty()
+        || !id_prob.iter().all(|v| (0.0..=1.0).contains(v))
+        || !pseudocount.is_finite()
+        || pseudocount <= 0.
+    {
+        return None;
+    }
     let counts = AlleleCounts::new(ad, dp)?;
     let (ad_sum, dp_sum) = counts.dot_id_prob(id_prob)?;
     let s2_m2 = &dp_sum - &ad_sum + pseudocount;
@@ -139,5 +150,18 @@ pub fn variant_ELBO_gain(
         let ss = dp + pseudocount * 2.0;
         *elbo = s1 * digamma(s1) + s2 * digamma(s2) - ss * digamma(ss);
     }
-    Some(&elbo2 - &elbo1)
+    let gain = &elbo2 - &elbo1;
+    gain.iter().all(|v| v.is_finite()).then_some(gain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_empty_tie_breaks() {
+        assert!(variant_select(&Array2::zeros((0, 2)), None, 0).is_none());
+        let gt = ndarray::array![[0., 1.]];
+        assert!(variant_select(&gt, Some(&[f64::NAN]), 0).is_none());
+        assert_eq!(variant_select(&gt, None, 0).unwrap().1, ["#0", "#1"]);
+    }
 }

@@ -24,20 +24,26 @@ fn read_gz(path: &std::path::Path) -> String {
 }
 
 fn run_python_probe(script: &str) -> Option<String> {
-    let output = Command::new("python3")
+    let required = std::env::var_os("VIREO_REQUIRE_PYTHON").is_some();
+    let result = Command::new("python3")
         .arg("-c")
         .arg(script)
         .env("PYTHONPATH", "vireo")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        eprintln!(
-            "skipping Python parity probe: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
+        .output();
+    let output = match result {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!required, "Python parity probe failed: {error}");
+            eprintln!("skipping Python parity probe: {error}");
+            return None;
+        }
+        Err(err) => {
+            assert!(!required, "unable to run Python: {err}");
+            return None;
+        }
+    };
+    Some(String::from_utf8(output.stdout).expect("Python probe emitted invalid UTF-8"))
 }
 
 fn probe_line<'a>(output: &'a str, prefix: &str) -> &'a str {
@@ -414,7 +420,8 @@ fn matches_python_real_donor_vcf_sample_alignment() {
 import numpy as np
 from contextlib import redirect_stdout
 from vireoSNP.utils.vcf_utils import match_VCF_samples
-with open('/dev/null', 'w') as devnull, redirect_stdout(devnull):
+import os
+with open(os.devnull, 'w') as devnull, redirect_stdout(devnull):
     m = match_VCF_samples(
         'vireo/data/donors.cellSNP.vcf.gz',
         'vireo/data/donors.two.cellSNP.vcf.gz',
@@ -628,7 +635,8 @@ from contextlib import redirect_stdout
 from vireoSNP.utils.io_utils import match_donor_VCF, read_cellSNP
 from vireoSNP.utils.vcf_utils import load_VCF, parse_donor_GPb
 from vireoSNP.utils.vireo_wrap import vireo_wrap
-with open('/dev/null', 'w') as devnull, redirect_stdout(devnull):
+import os
+with open(os.devnull, 'w') as devnull, redirect_stdout(devnull):
     cell = read_cellSNP('vireo/data/cellSNP_mat', layers=['AD', 'DP'])
     donor = load_VCF(
         'vireo/data/donors.cellSNP.vcf.gz',
@@ -1557,4 +1565,27 @@ fn programs_report_errors() {
     assert_eq!(code, Some(1));
     assert!(err.contains("missing.tsv"), "{err}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn single_donor_fit_writes_an_empty_pair_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = fit("vireo/data/cellSNP_mat")
+        .infer_donors(1)
+        .cell_range(0, 3)
+        .n_init(1)
+        .seed(1)
+        .doublets(true)
+        .run()
+        .unwrap();
+    let n = result.cell_names.len();
+    assert!(n > 0);
+    assert_eq!(result.result.id_prob.dim(), (n, 1));
+    assert!(result.result.id_prob.iter().all(|&x| x == 1.));
+    assert_eq!(result.result.doublet_prob.dim(), (n, 0));
+    result.write_outputs(dir.path().to_str().unwrap()).unwrap();
+    let table = read_gz(&dir.path().join("prob_doublet.tsv.gz"));
+    let mut lines = table.lines();
+    assert_eq!(lines.next(), Some("cell"));
+    assert!(lines.eq(result.cell_names.iter().map(String::as_str)));
 }

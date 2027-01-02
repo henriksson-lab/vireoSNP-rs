@@ -2,6 +2,7 @@
 //!
 //! Port of `vireoSNP/utils/vcf_utils.py` by Yuanhua Huang (24/06/2019).
 
+use super::io_utils::{valid_field, Output};
 use crate::vireo_snp::utils::count_matrix::CountMatrix;
 use crate::vireo_snp::utils::vireo_base;
 use flate2::read::MultiGzDecoder;
@@ -37,6 +38,43 @@ pub struct VcfData {
     pub samples: Vec<String>,
     pub geno_info: Option<VcfGenoInfo>,
     pub n_snp_tagged: Vec<i64>,
+}
+
+impl VcfGenoInfo {
+    fn sparse_shape(&self) -> Option<(usize, usize)> {
+        let &[n, m] = self.i64_vecs.get("shape")?.as_slice() else {
+            return None;
+        };
+        let columns = u32::try_from(n).ok()? as usize;
+        let rows = u32::try_from(m).ok()? as usize;
+        let offsets = self.i64_vecs.get("indptr")?;
+        let indices = self.i64_vecs.get("indices")?;
+        if offsets.len() != rows.checked_add(1)?
+            || offsets.first() != Some(&0)
+            || offsets.last().copied()? != indices.len() as i64
+            || !offsets.is_sorted()
+            || indices.iter().any(|&col| col < 0 || col >= n)
+            || self.string_vecs.values().any(|v| v.len() != indices.len())
+        {
+            return None;
+        }
+        Some((columns, rows))
+    }
+}
+
+impl VcfData {
+    pub(super) fn valid_shape(&self) -> bool {
+        let n = self.variants.len();
+        let m = self.samples.len();
+        self.fixed_info.values().all(|v| v.len() == n)
+            && self.geno_info.as_ref().is_none_or(|g| {
+                g.string_matrices
+                    .values()
+                    .all(|rows| rows.len() == n && rows.iter().all(|row| row.len() == m))
+                    && ((g.i64_vecs.is_empty() && g.string_vecs.is_empty())
+                        || g.sparse_shape() == Some((m, n)))
+            })
+    }
 }
 
 /// Result of matching donors between two VCF files via [`match_VCF_samples`].
@@ -81,77 +119,149 @@ pub fn parse_sample_info(
     sparse: bool,
     format_list: Option<&[String]>,
 ) -> Option<(VcfGenoInfo, Vec<i64>)> {
-    if sample_dat.is_empty() {
-        return None;
+    let n = sample_dat.first()?.len().checked_sub(1)?;
+    let mut builder = SampleBuilder::new(n, sparse, format_list);
+    for row in sample_dat {
+        builder.push(row.first()?, row.iter().skip(1).map(String::as_str))?;
     }
-    let format_all: Vec<Vec<String>> = sample_dat
-        .iter()
-        .map(|x| x[0].split(':').map(|s| s.to_string()).collect())
-        .collect();
-    let format_list = format_list
-        .map(|x| x.to_vec())
-        .unwrap_or_else(|| format_all[0].clone());
-    let mut rv = VcfGenoInfo::default();
-    let mut n_snp_tagged = vec![0i64; format_list.len()];
-    for key in &format_list {
-        rv.string_vecs.insert(key.clone(), Vec::new());
+    builder.finish()
+}
+
+// Stream one row at a time, keeping only the requested fields. A sample may
+// omit trailing FORMAT values. This matters even for dense files (e.g. "./.").
+struct SampleBuilder {
+    n: usize,
+    sparse: bool,
+    keys: Option<Vec<String>>,
+    counts: Vec<i64>,
+    info: VcfGenoInfo,
+    indices: Vec<i64>,
+    offsets: Vec<i64>,
+}
+
+fn valid_keys(keys: &[&str]) -> bool {
+    !keys.is_empty()
+        && keys
+            .iter()
+            .enumerate()
+            .all(|(i, k)| valid_field(k) && !k.contains(':') && !keys[..i].contains(k))
+}
+
+impl SampleBuilder {
+    fn new(n: usize, sparse: bool, format_list: Option<&[String]>) -> Self {
+        Self {
+            n,
+            sparse,
+            keys: format_list.map(<[String]>::to_vec),
+            counts: Vec::new(),
+            info: VcfGenoInfo::default(),
+            indices: Vec::new(),
+            offsets: vec![0],
+        }
     }
-    if sparse {
-        if format_all.iter().any(|x| x != &format_list) {
+
+    fn push<'a>(&mut self, format: &str, samples: impl Iterator<Item = &'a str>) -> Option<()> {
+        let tags: Vec<_> = format.split(':').collect();
+        if !valid_keys(&tags) {
             return None;
         }
-        let mut indices = Vec::new();
-        let mut indptr = vec![0i64];
-        let mut cnt = 0i64;
-        let missing_val = vec!["."; format_list.len()].join(":");
-        for line in sample_dat {
-            for (i, cell) in line.iter().skip(1).enumerate() {
-                if cell == &missing_val || cell == "." {
+        let keys = self
+            .keys
+            .get_or_insert_with(|| tags.iter().map(|x| x.to_string()).collect());
+        if self.counts.is_empty() {
+            if !valid_keys(&keys.iter().map(String::as_str).collect::<Vec<_>>()) {
+                return None;
+            }
+            self.counts.resize(keys.len(), 0);
+        }
+        let positions: Vec<_> = keys
+            .iter()
+            .map(|k| tags.iter().position(|t| t == k))
+            .collect();
+        if self.sparse && (tags.len() != keys.len() || positions.iter().any(Option::is_none)) {
+            return None;
+        }
+
+        let mut dense = Vec::new();
+        if self.sparse {
+            for k in keys.iter() {
+                self.info.string_vecs.entry(k.clone()).or_default();
+            }
+        } else {
+            for (i, p) in positions.iter().enumerate() {
+                self.counts[i] += i64::from(p.is_some());
+                dense.push(Vec::with_capacity(self.n));
+            }
+        }
+        let mut seen = 0;
+        let mut parts = Vec::with_capacity(tags.len());
+        for (i, sample) in samples.enumerate() {
+            if i >= self.n || sample.is_empty() {
+                return None;
+            }
+            seen += 1;
+            if self.sparse && sample == "." {
+                continue;
+            }
+            parts.clear();
+            parts.extend(sample.split(':'));
+            if parts.len() > tags.len() || parts.contains(&"") {
+                return None;
+            }
+            if self.sparse {
+                if parts.iter().all(|x| *x == ".") {
                     continue;
                 }
-                let line_key: Vec<&str> = cell.split(':').collect();
-                for (k, key) in format_list.iter().enumerate() {
-                    if let Some(values) = rv.string_vecs.get_mut(key) {
-                        values.push(line_key[k].to_string());
-                    }
-                    n_snp_tagged[k] += 1;
-                }
-                cnt += 1;
-                indices.push(i as i64);
+                self.indices.push(i as i64);
             }
-            indptr.push(cnt);
-        }
-        rv.i64_vecs.insert("indices".to_string(), indices);
-        rv.i64_vecs.insert("indptr".to_string(), indptr);
-        rv.i64_vecs.insert(
-            "shape".to_string(),
-            vec![(sample_dat[0].len() - 1) as i64, sample_dat.len() as i64],
-        );
-    } else {
-        rv.string_vecs.clear();
-        for (j, line) in sample_dat.iter().enumerate() {
-            let line_split: Vec<Vec<&str>> = line
-                .iter()
-                .skip(1)
-                .map(|x| x.split(':').collect())
-                .collect();
-            for (il, key) in format_list.iter().enumerate() {
-                let values = if let Some(k) = format_all[j].iter().position(|x| x == key) {
-                    n_snp_tagged[il] += 1;
-                    line_split.iter().map(|x| x[k].to_string()).collect()
+            for (j, p) in positions.iter().enumerate() {
+                let value = p
+                    .and_then(|k| parts.get(k))
+                    .copied()
+                    .unwrap_or(".")
+                    .to_owned();
+                if self.sparse {
+                    self.info.string_vecs.get_mut(&keys[j])?.push(value);
                 } else {
-                    vec![".".to_string(); line_split.len()]
-                };
-                if let Some(rows) = rv.string_matrices.get_mut(key) {
-                    rows.push(values);
-                } else {
-                    rv.string_matrices.insert(key.clone(), vec![values]);
+                    dense[j].push(value);
                 }
             }
         }
+        if seen != self.n {
+            return None;
+        }
+        if self.sparse {
+            self.offsets.push(self.indices.len() as i64);
+            self.counts.fill(self.indices.len() as i64);
+        } else {
+            for (k, col) in keys.iter().zip(dense) {
+                self.info
+                    .string_matrices
+                    .entry(k.clone())
+                    .or_default()
+                    .push(col);
+            }
+        }
+        Some(())
     }
-    Some((rv, n_snp_tagged))
+
+    fn finish(mut self) -> Option<(VcfGenoInfo, Vec<i64>)> {
+        if self.counts.is_empty() {
+            return None;
+        }
+        if self.sparse {
+            self.info.i64_vecs.insert(
+                "shape".into(),
+                vec![self.n as i64, (self.offsets.len() - 1) as i64],
+            );
+            self.info.i64_vecs.insert("indices".into(), self.indices);
+            self.info.i64_vecs.insert("indptr".into(), self.offsets);
+        }
+        Some((self.info, self.counts))
+    }
 }
+
+const FIXED: [&str; 8] = ["CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"];
 
 /// Load a complete VCF file (plain text, `.gz` or `.bgz`).
 ///
@@ -179,625 +289,98 @@ pub fn load_VCF(
     sparse: bool,
     format_list: Option<&[String]>,
 ) -> Option<VcfData> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return None,
-    };
-    let mut reader: Box<dyn Read> = if path.ends_with(".gz") || path.ends_with(".bgz") {
+    let file = File::open(path).ok()?;
+    let reader: Box<dyn Read> = if path.ends_with(".gz") || path.ends_with(".bgz") {
         Box::new(MultiGzDecoder::new(file))
     } else {
         Box::new(file)
     };
-    let mut fixed_info: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut contig_lines = Vec::new();
-    let mut comment_lines = Vec::new();
-    let mut var_ids = Vec::new();
-    let mut obs_ids = Vec::new();
-    let mut obs_dat = Vec::new();
-    let mut key_ids = Vec::<String>::new();
-    if load_sample && sparse && !(path.ends_with(".gz") || path.ends_with(".bgz")) {
-        let mmap_file = match File::open(path) {
-            Ok(file) => file,
-            Err(_) => return None,
-        };
-        let mmap = match unsafe { memmap2::MmapOptions::new().map(&mmap_file) } {
-            Ok(mmap) => mmap,
-            Err(_) => return None,
-        };
-        let bytes = mmap.as_ref();
-        let reserve_rows = bytes.len() / 250;
-        let mut data_start = 0usize;
-        let mut line_start = 0usize;
-        while line_start < bytes.len() {
-            let mut line_end = match memchr::memchr(b'\n', &bytes[line_start..]) {
-                Some(offset) => line_start + offset,
-                None => bytes.len(),
-            };
-            let next_line = if line_end < bytes.len() {
-                line_end + 1
-            } else {
-                line_end
-            };
-            if line_end > line_start && bytes[line_end - 1] == b'\r' {
-                line_end -= 1;
-            }
-            if line_start == line_end {
-                line_start = next_line;
-                continue;
-            }
-            let line = &bytes[line_start..line_end];
-            if line[0] != b'#' {
-                data_start = line_start;
-                break;
-            }
-            if line.starts_with(b"##contig=") {
-                contig_lines.push(unsafe { std::str::from_utf8_unchecked(line) }.to_string());
-            }
-            if line.starts_with(b"#CHROM") {
-                key_ids.clear();
-                let mut p = 0usize;
-                let mut field_i = 0usize;
-                while p <= line.len() {
-                    let start = p;
-                    while p < line.len() && line[p] != b'\t' {
-                        p += 1;
-                    }
-                    let mut field = &line[start..p];
-                    if field_i < 8 {
-                        if field.first() == Some(&b'#') {
-                            field = &field[1..];
-                        }
-                        key_ids.push(unsafe { std::str::from_utf8_unchecked(field) }.to_string());
-                    } else if field_i >= 9 {
-                        obs_ids.push(unsafe { std::str::from_utf8_unchecked(field) }.to_string());
-                    }
-                    field_i += 1;
-                    if p == line.len() {
-                        break;
-                    }
-                    p += 1;
-                }
-            } else {
-                comment_lines.push(unsafe { std::str::from_utf8_unchecked(line) }.to_string());
-            }
-            line_start = next_line;
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    let mut result = VcfData::default();
+    let mut columns = [const { Vec::new() }; 8];
+    let mut header = false;
+    let mut sample_data = None;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
         }
-        if data_start == 0 || key_ids.len() < 8 {
-            return None;
+        let text = line.trim_end_matches(['\r', '\n']);
+        if text.starts_with("##") && !header {
+            if text.starts_with("##contig=") {
+                result.contigs.push(text.to_owned());
+            }
+            result.comments.push(text.to_owned());
+            continue;
         }
-        let mut format_keys = format_list.map(|x| x.to_vec()).unwrap_or_default();
-        if format_keys.is_empty() {
-            let mut first_end = match memchr::memchr(b'\n', &bytes[data_start..]) {
-                Some(offset) => data_start + offset,
-                None => bytes.len(),
-            };
-            if first_end > data_start && bytes[first_end - 1] == b'\r' {
-                first_end -= 1;
-            }
-            let line = &bytes[data_start..first_end];
-            let mut p = 0usize;
-            for _ in 0..8 {
-                while p < line.len() && line[p] != b'\t' {
-                    p += 1;
-                }
-                if p < line.len() {
-                    p += 1;
-                }
-            }
-            let fmt_start = p;
-            while p < line.len() && line[p] != b'\t' {
-                p += 1;
-            }
-            let fmt_b = &line[fmt_start..p];
-            let mut q = 0usize;
-            while q <= fmt_b.len() {
-                let start = q;
-                while q < fmt_b.len() && fmt_b[q] != b':' {
-                    q += 1;
-                }
-                format_keys
-                    .push(unsafe { std::str::from_utf8_unchecked(&fmt_b[start..q]) }.to_string());
-                if q == fmt_b.len() {
-                    break;
-                }
-                q += 1;
-            }
-        }
-        let expected_format = format_keys.join(":").into_bytes();
-        let n_threads = std::thread::available_parallelism()
-            .map(|x| x.get())
-            .unwrap_or(1)
-            .clamp(1, 16);
-        let body_len = bytes.len().saturating_sub(data_start);
-        let mut starts = Vec::with_capacity(n_threads + 1);
-        starts.push(data_start);
-        for t in 1..n_threads {
-            let mut start = data_start + body_len * t / n_threads;
-            if start < bytes.len() && bytes[start - 1] != b'\n' {
-                match memchr::memchr(b'\n', &bytes[start..]) {
-                    Some(offset) => start += offset + 1,
-                    None => start = bytes.len(),
-                }
-            }
-            starts.push(start);
-        }
-        starts.push(bytes.len());
-        let bytes_ref = bytes;
-        let parsed = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for t in 0..n_threads {
-                let start = starts[t];
-                let end = starts[t + 1];
-                let format_keys = &format_keys;
-                let expected_format = expected_format.as_slice();
-                handles.push(scope.spawn(move || {
-                    let reserve_rows = (end - start) / 350;
-                    let reserve_nnz = reserve_rows.saturating_mul(8);
-                    let mut local_var_ids = Vec::<String>::with_capacity(reserve_rows);
-                    let mut local_fixed_cols: Vec<Vec<String>> =
-                        (0..8).map(|_| Vec::with_capacity(reserve_rows)).collect();
-                    let mut local_geno = (0..format_keys.len())
-                        .map(|_| Vec::<String>::with_capacity(reserve_nnz))
-                        .collect::<Vec<_>>();
-                    let mut local_n_tagged = vec![0i64; format_keys.len()];
-                    let mut local_indices = Vec::<i64>::with_capacity(reserve_nnz);
-                    let mut local_indptr = Vec::<i64>::with_capacity(reserve_rows + 1);
-                    local_indptr.push(0);
-                    let mut local_cnt = 0i64;
-                    let mut line_start = start;
-                    while line_start < end {
-                        let mut line_end = match memchr::memchr(b'\n', &bytes_ref[line_start..end])
-                        {
-                            Some(offset) => line_start + offset,
-                            None => end,
-                        };
-                        let next_line = if line_end < end {
-                            line_end + 1
-                        } else {
-                            line_end
-                        };
-                        if line_end > line_start && bytes_ref[line_end - 1] == b'\r' {
-                            line_end -= 1;
-                        }
-                        if line_start == line_end {
-                            line_start = next_line;
-                            continue;
-                        }
-                        let line = &bytes_ref[line_start..line_end];
-                        let mut fields = [(0usize, 0usize); 9];
-                        let mut p = 0usize;
-                        for field in &mut fields {
-                            let start = p;
-                            while p < line.len() && line[p] != b'\t' {
-                                p += 1;
-                            }
-                            *field = (start, p);
-                            if p < line.len() {
-                                p += 1;
-                            }
-                        }
-                        let chrom_b = &line[fields[0].0..fields[0].1];
-                        let pos_b = &line[fields[1].0..fields[1].1];
-                        let id_b = &line[fields[2].0..fields[2].1];
-                        let ref_b = &line[fields[3].0..fields[3].1];
-                        let alt_b = &line[fields[4].0..fields[4].1];
-                        let qual_b = &line[fields[5].0..fields[5].1];
-                        let filter_b = &line[fields[6].0..fields[6].1];
-                        let info_b = &line[fields[7].0..fields[7].1];
-                        let fmt_b = &line[fields[8].0..fields[8].1];
-                        if biallelic_only && (ref_b.len() > 1 || alt_b.len() > 1) {
-                            line_start = next_line;
-                            continue;
-                        }
-                        if fmt_b != expected_format {
-                            return None;
-                        }
-                        let chrom = unsafe { std::str::from_utf8_unchecked(chrom_b) };
-                        let pos_s = unsafe { std::str::from_utf8_unchecked(pos_b) };
-                        let ref_s = unsafe { std::str::from_utf8_unchecked(ref_b) };
-                        let alt_s = unsafe { std::str::from_utf8_unchecked(alt_b) };
-                        local_fixed_cols[0].push(chrom.to_string());
-                        local_fixed_cols[1].push(pos_s.to_string());
-                        local_fixed_cols[2]
-                            .push(unsafe { std::str::from_utf8_unchecked(id_b) }.to_string());
-                        local_fixed_cols[3].push(ref_s.to_string());
-                        local_fixed_cols[4].push(alt_s.to_string());
-                        local_fixed_cols[5]
-                            .push(unsafe { std::str::from_utf8_unchecked(qual_b) }.to_string());
-                        local_fixed_cols[6]
-                            .push(unsafe { std::str::from_utf8_unchecked(filter_b) }.to_string());
-                        local_fixed_cols[7]
-                            .push(unsafe { std::str::from_utf8_unchecked(info_b) }.to_string());
-                        let mut variant = String::with_capacity(
-                            chrom.len() + pos_s.len() + ref_s.len() + alt_s.len() + 3,
-                        );
-                        variant.push_str(chrom);
-                        variant.push('_');
-                        variant.push_str(pos_s);
-                        variant.push('_');
-                        variant.push_str(ref_s);
-                        variant.push('_');
-                        variant.push_str(alt_s);
-                        local_var_ids.push(variant);
-                        let mut sample_i = 0usize;
-                        while p <= line.len() {
-                            let start = p;
-                            while p < line.len() && line[p] != b'\t' {
-                                p += 1;
-                            }
-                            let cell = &line[start..p];
-                            if cell != b"." && cell.iter().any(|&b| b != b'.' && b != b':') {
-                                let mut q = 0usize;
-                                for (k, values) in local_geno.iter_mut().enumerate() {
-                                    let val_start = q;
-                                    while q < cell.len() && cell[q] != b':' {
-                                        q += 1;
-                                    }
-                                    values.push(
-                                        unsafe {
-                                            std::str::from_utf8_unchecked(&cell[val_start..q])
-                                        }
-                                        .to_string(),
-                                    );
-                                    local_n_tagged[k] += 1;
-                                    if q < cell.len() {
-                                        q += 1;
-                                    }
-                                }
-                                local_indices.push(sample_i as i64);
-                                local_cnt += 1;
-                            }
-                            sample_i += 1;
-                            if p == line.len() {
-                                break;
-                            }
-                            p += 1;
-                        }
-                        local_indptr.push(local_cnt);
-                        line_start = next_line;
-                    }
-                    Some((
-                        local_var_ids,
-                        local_fixed_cols,
-                        local_geno,
-                        local_n_tagged,
-                        local_indices,
-                        local_indptr,
-                        local_cnt,
-                    ))
-                }));
-            }
-            let mut parsed = Vec::with_capacity(n_threads);
-            for handle in handles {
-                parsed.push(handle.join().ok()??);
-            }
-            Some(parsed)
-        })?;
-        let mut fixed_cols: Vec<Vec<String>> =
-            (0..8).map(|_| Vec::with_capacity(reserve_rows)).collect();
-        let mut geno_info = VcfGenoInfo::default();
-        let mut n_snp_tagged = vec![0i64; format_keys.len()];
-        let mut indices = Vec::<i64>::new();
-        let mut indptr = vec![0i64];
-        let mut cnt = 0i64;
-        for key in &format_keys {
-            geno_info.string_vecs.insert(key.clone(), Vec::new());
-        }
-        for (
-            local_var_ids,
-            local_fixed_cols,
-            local_geno,
-            local_n_tagged,
-            local_indices,
-            local_indptr,
-            local_cnt,
-        ) in parsed
-        {
-            var_ids.extend(local_var_ids);
-            for (col, values) in local_fixed_cols.into_iter().enumerate() {
-                fixed_cols[col].extend(values);
-            }
-            for (k, (key, values_in)) in format_keys.iter().zip(local_geno).enumerate() {
-                if let Some(values) = geno_info.string_vecs.get_mut(key) {
-                    values.extend(values_in);
-                }
-                n_snp_tagged[k] += local_n_tagged[k];
-            }
-            indices.extend(local_indices);
-            for value in local_indptr.into_iter().skip(1) {
-                indptr.push(cnt + value);
-            }
-            cnt += local_cnt;
-        }
-        for (key, values) in key_ids.into_iter().zip(fixed_cols.into_iter()) {
-            fixed_info.insert(key, values);
-        }
-        geno_info.i64_vecs.insert("indices".to_string(), indices);
-        geno_info.i64_vecs.insert("indptr".to_string(), indptr);
-        geno_info.i64_vecs.insert(
-            "shape".to_string(),
-            vec![obs_ids.len() as i64, var_ids.len() as i64],
-        );
-        return Some(VcfData {
-            variants: var_ids,
-            fixed_info,
-            contigs: contig_lines,
-            comments: comment_lines,
-            samples: obs_ids,
-            geno_info: Some(geno_info),
-            n_snp_tagged,
-        });
-    }
-    if !load_sample {
-        if !(path.ends_with(".gz") || path.ends_with(".bgz")) {
-            let mmap_file = match File::open(path) {
-                Ok(file) => file,
-                Err(_) => return None,
-            };
-            let mmap = match unsafe { memmap2::MmapOptions::new().map(&mmap_file) } {
-                Ok(mmap) => mmap,
-                Err(_) => return None,
-            };
-            let bytes = mmap.as_ref();
-            let reserve_rows = bytes.len() / 50;
-            var_ids.reserve(reserve_rows);
-            let mut fixed_cols = Vec::<Vec<String>>::new();
-            let mut line_start = 0usize;
-            while line_start < bytes.len() {
-                let mut line_end = match memchr::memchr(b'\n', &bytes[line_start..]) {
-                    Some(offset) => line_start + offset,
-                    None => bytes.len(),
-                };
-                let next_line = if line_end < bytes.len() {
-                    line_end + 1
-                } else {
-                    line_end
-                };
-                if line_end > line_start && bytes[line_end - 1] == b'\r' {
-                    line_end -= 1;
-                }
-                if line_start == line_end {
-                    line_start = next_line;
-                    continue;
-                }
-                let line = &bytes[line_start..line_end];
-                if line[0] == b'#' {
-                    if line.starts_with(b"##contig=") {
-                        contig_lines
-                            .push(unsafe { std::str::from_utf8_unchecked(line) }.to_string());
-                    }
-                    if line.starts_with(b"#CHROM") {
-                        key_ids.clear();
-                        let mut p = 0usize;
-                        for _ in 0..8 {
-                            let start = p;
-                            while p < line.len() && line[p] != b'\t' {
-                                p += 1;
-                            }
-                            let mut field = &line[start..p];
-                            if field.first() == Some(&b'#') {
-                                field = &field[1..];
-                            }
-                            key_ids
-                                .push(unsafe { std::str::from_utf8_unchecked(field) }.to_string());
-                            if p < line.len() {
-                                p += 1;
-                            }
-                        }
-                        fixed_cols = (0..key_ids.len())
-                            .map(|_| Vec::with_capacity(reserve_rows))
-                            .collect();
-                    } else {
-                        comment_lines
-                            .push(unsafe { std::str::from_utf8_unchecked(line) }.to_string());
-                    }
-                } else {
-                    if key_ids.len() < 8 || fixed_cols.len() < 8 {
-                        return None;
-                    }
-                    let mut fields = [(0usize, 0usize); 8];
-                    let mut p = 0usize;
-                    for field in &mut fields {
-                        let start = p;
-                        while p < line.len() && line[p] != b'\t' {
-                            p += 1;
-                        }
-                        *field = (start, p);
-                        if p < line.len() {
-                            p += 1;
-                        }
-                    }
-                    let chrom_b = &line[fields[0].0..fields[0].1];
-                    let pos_b = &line[fields[1].0..fields[1].1];
-                    let id_b = &line[fields[2].0..fields[2].1];
-                    let ref_b = &line[fields[3].0..fields[3].1];
-                    let alt_b = &line[fields[4].0..fields[4].1];
-                    let qual_b = &line[fields[5].0..fields[5].1];
-                    let filter_b = &line[fields[6].0..fields[6].1];
-                    let info_b = &line[fields[7].0..fields[7].1];
-                    if biallelic_only && (ref_b.len() > 1 || alt_b.len() > 1) {
-                        line_start = next_line;
-                        continue;
-                    }
-                    let chrom = unsafe { std::str::from_utf8_unchecked(chrom_b) };
-                    let pos_s = unsafe { std::str::from_utf8_unchecked(pos_b) };
-                    let ref_s = unsafe { std::str::from_utf8_unchecked(ref_b) };
-                    let alt_s = unsafe { std::str::from_utf8_unchecked(alt_b) };
-                    fixed_cols[0].push(chrom.to_string());
-                    fixed_cols[1].push(pos_s.to_string());
-                    fixed_cols[2].push(unsafe { std::str::from_utf8_unchecked(id_b) }.to_string());
-                    fixed_cols[3].push(ref_s.to_string());
-                    fixed_cols[4].push(alt_s.to_string());
-                    fixed_cols[5]
-                        .push(unsafe { std::str::from_utf8_unchecked(qual_b) }.to_string());
-                    fixed_cols[6]
-                        .push(unsafe { std::str::from_utf8_unchecked(filter_b) }.to_string());
-                    fixed_cols[7]
-                        .push(unsafe { std::str::from_utf8_unchecked(info_b) }.to_string());
-                    let mut variant = String::with_capacity(
-                        chrom.len() + pos_s.len() + ref_s.len() + alt_s.len() + 3,
-                    );
-                    variant.push_str(chrom);
-                    variant.push('_');
-                    variant.push_str(pos_s);
-                    variant.push('_');
-                    variant.push_str(ref_s);
-                    variant.push('_');
-                    variant.push_str(alt_s);
-                    var_ids.push(variant);
-                }
-                line_start = next_line;
-            }
-            for (key, values) in key_ids.into_iter().zip(fixed_cols.into_iter()) {
-                fixed_info.insert(key, values);
-            }
-            return Some(VcfData {
-                variants: var_ids,
-                fixed_info,
-                contigs: contig_lines,
-                comments: comment_lines,
-                ..Default::default()
-            });
-        }
-        let mut text = String::new();
-        if reader.read_to_string(&mut text).is_err() {
-            return None;
-        }
-        let reserve_rows = text.len() / 50;
-        var_ids.reserve(reserve_rows);
-        let mut fixed_cols = Vec::<Vec<String>>::new();
-        for line_raw in text.lines() {
-            let line = line_raw.trim_end_matches('\r');
-            if line.starts_with('#') {
-                if line.starts_with("##contig=") {
-                    contig_lines.push(line.to_string());
-                }
-                if line.starts_with("#CHROM") {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    key_ids = parts
-                        .iter()
-                        .take(8)
-                        .map(|s| s.trim_start_matches('#').to_string())
-                        .collect();
-                    fixed_cols = (0..key_ids.len())
-                        .map(|_| Vec::with_capacity(reserve_rows))
-                        .collect();
-                } else {
-                    comment_lines.push(line.to_string());
-                }
-            } else {
-                if key_ids.len() < 8 || fixed_cols.len() < 8 {
-                    return None;
-                }
-                let mut parts = line.split('\t');
-                let chrom = parts.next()?;
-                let pos = parts.next()?;
-                let id = parts.next()?;
-                let ref_allele = parts.next()?;
-                let alt_allele = parts.next()?;
-                let qual = parts.next()?;
-                let filter = parts.next()?;
-                let info = parts.next()?;
-                if biallelic_only && (ref_allele.len() > 1 || alt_allele.len() > 1) {
-                    continue;
-                }
-                fixed_cols[0].push(chrom.to_string());
-                fixed_cols[1].push(pos.to_string());
-                fixed_cols[2].push(id.to_string());
-                fixed_cols[3].push(ref_allele.to_string());
-                fixed_cols[4].push(alt_allele.to_string());
-                fixed_cols[5].push(qual.to_string());
-                fixed_cols[6].push(filter.to_string());
-                fixed_cols[7].push(info.to_string());
-                var_ids.push(format!("{chrom}_{pos}_{ref_allele}_{alt_allele}"));
-            }
-        }
-        for (key, values) in key_ids.into_iter().zip(fixed_cols.into_iter()) {
-            fixed_info.insert(key, values);
-        }
-        return Some(VcfData {
-            variants: var_ids,
-            fixed_info,
-            contigs: contig_lines,
-            comments: comment_lines,
-            ..Default::default()
-        });
-    }
-    for line in BufReader::new(reader).lines().map_while(Result::ok) {
-        if line.starts_with('#') {
-            if line.starts_with("##contig=") {
-                contig_lines.push(line.clone());
-            }
-            if line.starts_with("#CHROM") {
-                let parts: Vec<String> =
-                    line.trim_end().split('\t').map(|s| s.to_string()).collect();
-                if load_sample {
-                    obs_ids = parts.iter().skip(9).cloned().collect();
-                }
-                key_ids = parts
-                    .iter()
-                    .take(8)
-                    .map(|s| s.trim_start_matches('#').to_string())
-                    .collect();
-                for key in &key_ids {
-                    fixed_info.insert(key.clone(), Vec::new());
-                }
-            } else {
-                comment_lines.push(line);
-            }
-        } else if load_sample {
-            let list_val: Vec<String> =
-                line.trim_end().split('\t').map(|s| s.to_string()).collect();
-            if biallelic_only && (list_val[3].len() > 1 || list_val[4].len() > 1) {
-                continue;
-            }
-            obs_dat.push(list_val.iter().skip(8).cloned().collect());
-            for (i, key) in key_ids.iter().enumerate() {
-                if let Some(values) = fixed_info.get_mut(key) {
-                    values.push(list_val[i].clone());
-                }
-            }
-            var_ids.push(
-                [0usize, 1, 3, 4]
-                    .iter()
-                    .map(|&i| list_val[i].clone())
-                    .collect::<Vec<_>>()
-                    .join("_"),
-            );
-        } else {
-            let line_trimmed = line.trim_end();
-            let list_val: Vec<&str> = line_trimmed.split('\t').take(key_ids.len()).collect();
-            if list_val.len() < key_ids.len() || list_val.len() < 5 {
+        if let Some(fields) = text.strip_prefix('#') {
+            if header {
                 return None;
             }
-            if biallelic_only && (list_val[3].len() > 1 || list_val[4].len() > 1) {
-                continue;
+            let mut fields = fields.split('\t');
+            if fields.by_ref().take(8).ne(FIXED) {
+                return None;
             }
-            for (i, key) in key_ids.iter().enumerate() {
-                if let Some(values) = fixed_info.get_mut(key) {
-                    values.push(list_val[i].to_string());
+            header = true;
+            if let Some(tag) = fields.next() {
+                if tag != "FORMAT" {
+                    return None;
                 }
+                if load_sample {
+                    result.samples = fields.map(str::to_owned).collect();
+                    let mut unique = std::collections::HashSet::new();
+                    if result.samples.is_empty()
+                        || result
+                            .samples
+                            .iter()
+                            .any(|s| !valid_field(s) || !unique.insert(s))
+                    {
+                        return None;
+                    }
+                    sample_data = Some(SampleBuilder::new(
+                        result.samples.len(),
+                        sparse,
+                        format_list,
+                    ));
+                }
+            } else if load_sample {
+                return None;
             }
-            var_ids.push(format!(
-                "{}_{}_{}_{}",
-                list_val[0], list_val[1], list_val[3], list_val[4]
-            ));
+            continue;
         }
+        if !header {
+            return None;
+        }
+        let mut fields = text.split('\t');
+        let mut fixed = [""; 8];
+        for value in &mut fixed {
+            *value = fields.next().filter(|s| !s.is_empty())?;
+        }
+        let [chrom, pos, _, reference, alt, _, _, _] = fixed;
+        if biallelic_only && (reference.len() > 1 || alt.len() > 1) {
+            continue;
+        }
+        if let Some(data) = &mut sample_data {
+            data.push(fields.next()?, fields)?;
+        }
+        for (column, value) in columns.iter_mut().zip(fixed) {
+            column.push(value.to_owned());
+        }
+        result
+            .variants
+            .push(format!("{chrom}_{pos}_{reference}_{alt}"));
     }
-    let mut rv = VcfData {
-        variants: var_ids,
-        fixed_info,
-        contigs: contig_lines,
-        comments: comment_lines,
-        ..Default::default()
-    };
-    if load_sample {
-        rv.samples = obs_ids;
-        let (geno_info, n_snp_tagged) = parse_sample_info(&obs_dat, sparse, format_list)?;
-        rv.geno_info = Some(geno_info);
-        rv.n_snp_tagged = n_snp_tagged;
+    if !header {
+        return None;
     }
-    Some(rv)
+    if let Some(data) = sample_data {
+        let (info, counts) = data.finish()?;
+        result.geno_info = Some(info);
+        result.n_snp_tagged = counts;
+    }
+    result.fixed_info = FIXED.into_iter().map(str::to_owned).zip(columns).collect();
+    Some(result)
 }
 
 /// Write VCF data to an HDF5 file.
@@ -807,7 +390,11 @@ pub fn load_VCF(
 /// dense string matrices, and integer vectors used by the sparse layout.
 /// Returns `None` if creation or any dataset write fails.
 pub fn write_VCF_to_hdf5(vcf_dat: &VcfData, out_file: &str) -> Option<()> {
-    let mut file = hdf5_pure_rust::WritableFile::create(out_file).ok()?;
+    if !vcf_dat.valid_shape() {
+        return None;
+    }
+    let output = Output::new(out_file)?;
+    let mut file = hdf5_pure_rust::WritableFile::create(output.file.path()).ok()?;
     for (key, values) in [
         ("contigs", &vcf_dat.contigs),
         ("samples", &vcf_dat.samples),
@@ -863,7 +450,8 @@ pub fn write_VCF_to_hdf5(vcf_dat: &VcfData, out_file: &str) -> Option<()> {
         }
     }
     file.flush().ok()?;
-    Some(())
+    drop(file);
+    output.finish()
 }
 
 /// Convert sparse `GenoINFO` entries (e.g. `AD`, `DP`) into variant-by-cell
@@ -883,43 +471,38 @@ pub fn read_sparse_GeneINFO(
     let axes = axes
         .map(|x| x.to_vec())
         .unwrap_or_else(|| vec![-1; keys.len()]);
-    let shape = match geno_info.i64_vecs.get("shape") {
-        Some(v) if v.len() == 2 => (v[0] as usize, v[1] as usize),
-        _ => return None,
-    };
-    let indptr = match geno_info.i64_vecs.get("indptr") {
-        Some(v) => v,
-        _ => return None,
-    };
-    let indices = match geno_info.i64_vecs.get("indices") {
-        Some(v) => v,
-        _ => return None,
-    };
+    if axes.len() != keys.len() {
+        return None;
+    }
+    let shape = geno_info.sparse_shape()?;
+    let indptr = geno_info.i64_vecs.get("indptr")?;
+    let indices = geno_info.i64_vecs.get("indices")?;
     let mut rv = BTreeMap::new();
     for (ki, key) in keys.iter().enumerate() {
-        let values = match geno_info.string_vecs.get(key) {
-            Some(v) => v,
-            _ => return None,
-        };
+        let values = geno_info.string_vecs.get(key)?;
         let mut entries = Vec::with_capacity(values.len());
         for row in 0..shape.1 {
             let start = indptr[row] as usize;
             let end = indptr[row + 1] as usize;
             for p in start..end {
                 let col = indices[p] as usize;
-                let parts: Vec<&str> = values[p].split(',').collect();
-                let axis = axes.get(ki).copied().unwrap_or(-1);
-                let idx = if axis < 0 {
-                    parts.len().saturating_sub((-axis) as usize)
+                let axis = axes[ki];
+                let idx = usize::try_from(axis.unsigned_abs()).ok()?;
+                let part = if values[p] == "." {
+                    "."
+                } else if axis < 0 {
+                    values[p].split(',').nth_back(idx - 1)?
                 } else {
-                    axis as usize
+                    values[p].split(',').nth(idx)?
                 };
-                let count = parts
-                    .get(idx)
-                    .copied()
-                    .unwrap_or("0")
-                    .parse::<f64>()
-                    .unwrap_or(0.0);
+                let count = if part == "." {
+                    0.0
+                } else {
+                    part.parse::<f64>().ok()?
+                };
+                if !count.is_finite() || count < 0.0 {
+                    return None;
+                }
                 entries.push((row as u32, col as u32, count));
             }
         }
@@ -941,7 +524,13 @@ pub fn GenoINFO_maker(
     ad_reads: &ndarray::Array2<f64>,
     dp_reads: &ndarray::Array2<f64>,
 ) -> Option<BTreeMap<String, Vec<Vec<String>>>> {
-    if gt_prob.shape()[0] != ad_reads.nrows()
+    if gt_prob.shape()[2] != 3
+        || gt_prob.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || ad_reads
+            .iter()
+            .chain(dp_reads)
+            .any(|v| !v.is_finite() || *v < 0.0 || *v >= i64::MAX as f64)
+        || gt_prob.shape()[0] != ad_reads.nrows()
         || gt_prob.shape()[1] != ad_reads.ncols()
         || ad_reads.raw_dim() != dp_reads.raw_dim()
     {
@@ -993,24 +582,36 @@ pub fn GenoINFO_maker(
 
 /// Write `vcf_dat` to disk as a VCF file.
 ///
-/// Existing `##FORMAT` lines for any of `geno_tags` are dropped from the
-/// header and replaced with standard descriptions for `GT`, `AD`, `DP`,
-/// and `PL`. Fixed columns are written followed by one `FORMAT` column
-/// per sample. The file is gzip-compressed if `out_file` ends in `.gz`.
+/// Standard descriptions replace matching `##FORMAT` lines for the selected
+/// `GT`, `AD`, `DP` and `PL` tags. Other definitions are preserved. Files ending
+/// in `.gz` or `.bgz` use ordinary gzip compression (without a BGZF index).
 pub fn write_VCF(out_file: &str, vcf_dat: &VcfData, geno_tags: Option<&[String]>) -> Option<()> {
     let geno_tags = geno_tags
         .map(|x| x.to_vec())
         .unwrap_or_else(|| vec!["GT".into(), "AD".into(), "DP".into(), "PL".into()]);
-    let file = std::io::BufWriter::new(File::create(out_file).ok()?);
-    if out_file.ends_with(".gz") {
+    if !vcf_dat.valid_shape()
+        || !vcf_dat.samples.iter().all(|s| valid_field(s))
+        || (!geno_tags.is_empty()
+            && !valid_keys(&geno_tags.iter().map(String::as_str).collect::<Vec<_>>()))
+        || vcf_dat
+            .comments
+            .iter()
+            .any(|s| s.contains(['\n', '\r', '\0']))
+    {
+        return None;
+    }
+    let output = Output::new(out_file)?;
+    let file = std::io::BufWriter::new(output.file.reopen().ok()?);
+    if out_file.ends_with(".gz") || out_file.ends_with(".bgz") {
         let mut f = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         write_VCF_to(&mut f, vcf_dat, geno_tags)?;
-        f.finish().ok()?.flush().ok()
+        f.finish().ok()?.flush().ok()?;
     } else {
         let mut f = file;
         write_VCF_to(&mut f, vcf_dat, geno_tags)?;
-        f.flush().ok()
+        f.flush().ok()?;
     }
+    output.finish()
 }
 
 /// Write the text of a VCF file to `f`; see [`write_VCF`].
@@ -1019,7 +620,9 @@ fn write_VCF_to(f: &mut impl Write, vcf_dat: &VcfData, geno_tags: Vec<String>) -
         let mut tag_found = false;
         if line.starts_with("##FORMAT=<ID=") {
             for tag in &geno_tags {
-                if line.starts_with(&format!("##FORMAT=<ID={tag}")) {
+                if matches!(tag.as_str(), "GT" | "AD" | "DP" | "PL")
+                    && line.starts_with(&format!("##FORMAT=<ID={tag},"))
+                {
                     tag_found = true;
                 }
             }
@@ -1074,7 +677,7 @@ fn write_VCF_to(f: &mut impl Write, vcf_dat: &VcfData, geno_tags: Vec<String>) -
                 Some(v) => v,
                 _ => return None,
             };
-            let value = values.get(i)?;
+            let value = values.get(i).filter(|v| valid_field(v))?;
             line.push(value.clone());
         }
         if !geno_tags.is_empty() {
@@ -1088,7 +691,7 @@ fn write_VCF_to(f: &mut impl Write, vcf_dat: &VcfData, geno_tags: Vec<String>) -
                         _ => return None,
                     };
                     let row = rows.get(i)?;
-                    let value = row.get(s)?;
+                    let value = row.get(s).filter(|v| valid_field(v) && !v.contains(':'))?;
                     values.push(value.clone());
                 }
                 line.push(values.join(":"));
@@ -1109,7 +712,7 @@ fn write_VCF_to(f: &mut impl Write, vcf_dat: &VcfData, geno_tags: Vec<String>) -
 ///
 /// Returns a `(variants, samples, 3)` tensor of normalised probabilities.
 pub fn parse_donor_GPb(gt_dat: &[Vec<String>], tag: &str, min_prob: f64) -> Option<Array3<f64>> {
-    if !matches!(tag, "GT" | "GP" | "PL") {
+    if !matches!(tag, "GT" | "GP" | "PL") || !min_prob.is_finite() || min_prob < 0.0 {
         return None;
     }
     if gt_dat.is_empty() {
@@ -1119,6 +722,9 @@ pub fn parse_donor_GPb(gt_dat: &[Vec<String>], tag: &str, min_prob: f64) -> Opti
     if gt_dat.iter().any(|row| row.len() != n_sample) {
         return None;
     }
+    if n_sample > 0 {
+        vireo_base::check_shape(&[gt_dat.len(), n_sample, 3])?;
+    }
     let mut gt_prob = Array3::<f64>::zeros((gt_dat.len(), n_sample, 3));
     for i in 0..gt_dat.len() {
         for j in 0..gt_dat[i].len() {
@@ -1127,7 +733,7 @@ pub fn parse_donor_GPb(gt_dat: &[Vec<String>], tag: &str, min_prob: f64) -> Opti
                 gt_prob[[i, j, g]] = prob[g] + min_prob;
             }
             let sum: f64 = (0..3).map(|g| gt_prob[[i, j, g]]).sum();
-            if sum == 0.0 {
+            if !sum.is_finite() || sum <= 0.0 {
                 return None;
             }
             for g in 0..3 {
@@ -1141,59 +747,44 @@ pub fn parse_donor_GPb(gt_dat: &[Vec<String>], tag: &str, min_prob: f64) -> Opti
 /// Decode a single FORMAT cell into a three-element genotype probability
 /// vector for the given `tag` (`GT`, `GP`, or `PL`).
 ///
-/// Missing-value encodings (`.`, `./.`, `.|.`) yield a flat `1/3` prior.
+/// Missing values and partially missing GT calls yield a flat `1/3` prior.
 pub fn parse_GT_code(code: &str, tag: &str) -> Option<[f64; 3]> {
-    if code == "." || code == "./." || code == ".|." {
-        return Some([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
+    if !matches!(tag, "GT" | "GP" | "PL") {
+        return None;
     }
-    match tag {
-        "GT" => {
-            let a = code
-                .chars()
-                .next()
-                .and_then(|c| c.to_digit(10))
-                .unwrap_or(0);
-            let b = code
-                .chars()
-                .last()
-                .and_then(|c| c.to_digit(10))
-                .unwrap_or(0);
-            let mut prob = [0.0, 0.0, 0.0];
-            let idx = (a + b) as usize;
-            if idx >= prob.len() {
-                return None;
-            }
-            prob[idx] = 1.0;
-            Some(prob)
-        }
-        "GP" => {
-            let prob: Vec<f64> = code
-                .split(',')
-                .filter_map(|x| x.parse::<f64>().ok())
-                .collect();
-            if prob.len() == 3 {
-                Some([prob[0], prob[1], prob[2]])
-            } else {
-                None
-            }
-        }
-        "PL" => {
-            let phred: Vec<f64> = code
-                .split(',')
-                .filter_map(|x| x.parse::<f64>().ok())
-                .collect();
-            if phred.len() != 3 {
-                return None;
-            }
-            let min = phred.iter().copied().fold(f64::INFINITY, f64::min);
-            Some([
-                10f64.powf(-0.1 * (phred[0] - min) - 0.025),
-                10f64.powf(-0.1 * (phred[1] - min) - 0.025),
-                10f64.powf(-0.1 * (phred[2] - min) - 0.025),
-            ])
-        }
-        _ => None,
+    if matches!(code, "." | "./." | ".|.") {
+        return Some([1.0 / 3.0; 3]);
     }
+    if tag == "GT" {
+        if code.split(['/', '|']).any(|allele| allele == ".") {
+            return Some([1.0 / 3.0; 3]);
+        }
+        let index = match code {
+            "0" | "0/0" | "0|0" => 0,
+            "0/1" | "1/0" | "0|1" | "1|0" => 1,
+            "1" | "1/1" | "1|1" => 2,
+            _ => return None,
+        };
+        let mut prob = [0.0; 3];
+        prob[index] = 1.0;
+        return Some(prob);
+    }
+    let mut prob = [0.0f64; 3];
+    let mut values = code.split(',');
+    for p in &mut prob {
+        *p = values.next()?.parse().ok()?;
+        if !p.is_finite() || *p < 0.0 {
+            return None;
+        }
+    }
+    if values.next().is_some() {
+        return None;
+    }
+    if tag == "PL" {
+        let min = prob.iter().copied().fold(f64::INFINITY, f64::min);
+        prob = prob.map(|v| 10f64.powf(-0.1 * (v - min) - 0.025));
+    }
+    Some(prob)
 }
 
 /// Match variant ids between two lists, tolerating an inconsistent
@@ -1258,50 +849,27 @@ pub fn match_VCF_samples(
     let gt_tags2 = [gt_tag2.to_string()];
     let vcf0 = load_VCF(vcf_file1, true, true, false, Some(&gt_tags1))?;
     let vcf1 = load_VCF(vcf_file2, true, true, false, Some(&gt_tags2))?;
-    let var0 = vcf0.variants.clone();
-    let var1 = vcf1.variants.clone();
-    let donor0 = vcf0.samples.clone();
-    let donor1 = vcf1.samples.clone();
-    let geno0 = match &vcf0.geno_info {
-        Some(m) => match m.string_matrices.get(gt_tag1) {
-            Some(v) => v.clone(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let geno1 = match &vcf1.geno_info {
-        Some(m) => match m.string_matrices.get(gt_tag2) {
-            Some(v) => v.clone(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let gpb0 = parse_donor_GPb(&geno0, gt_tag1, 0.0)?;
-    let gpb1 = parse_donor_GPb(&geno1, gt_tag2, 0.0)?;
+    if vcf0.n_snp_tagged.first() == Some(&0) || vcf1.n_snp_tagged.first() == Some(&0) {
+        return None;
+    }
+    let var0 = vcf0.variants;
+    let var1 = vcf1.variants;
+    let donor0 = vcf0.samples;
+    let donor1 = vcf1.samples;
+    let geno0 = vcf0.geno_info.as_ref()?.string_matrices.get(gt_tag1)?;
+    let geno1 = vcf1.geno_info.as_ref()?.string_matrices.get(gt_tag2)?;
+    let gpb0 = parse_donor_GPb(geno0, gt_tag1, 0.0)?;
+    let gpb1 = parse_donor_GPb(geno1, gt_tag2, 0.0)?;
     let pairs: Vec<(usize, usize)> = match_SNPs(&var1, &var0)
         .into_iter()
         .enumerate()
         .filter_map(|(i, v)| v.map(|j| (i, j)))
         .collect();
-    let mut diff = ndarray::Array2::<f64>::zeros((donor0.len(), donor1.len()));
-    for d0 in 0..donor0.len() {
-        for d1 in 0..donor1.len() {
-            let mut total = 0.0;
-            let mut count = 0usize;
-            for &(i1, i0) in &pairs {
-                for g in 0..gpb0.shape()[2].min(gpb1.shape()[2]) {
-                    total += (gpb0[[i0, d0, g]] - gpb1[[i1, d1, g]]).abs();
-                    count += 1;
-                }
-            }
-            diff[[d0, d1]] = if count == 0 {
-                f64::NAN
-            } else {
-                total / count as f64
-            };
-        }
+    if pairs.is_empty() {
+        return None;
     }
-    let n_gt = gpb0.shape()[2].min(gpb1.shape()[2]);
+    let n_gt = 3;
+    vireo_base::check_shape(&[pairs.len(), n_gt, donor0.len().max(donor1.len())])?;
     let mut flat0 = ndarray::Array2::<f64>::zeros((pairs.len() * n_gt, donor0.len()));
     let mut flat1 = ndarray::Array2::<f64>::zeros((pairs.len() * n_gt, donor1.len()));
     for (pair_idx, &(i1, i0)) in pairs.iter().enumerate() {
@@ -1315,7 +883,8 @@ pub fn match_VCF_samples(
             }
         }
     }
-    let (idx0, idx1, _) = vireo_base::optimal_match(&flat0, &flat1, Some(1), false)?;
+    let (idx0, idx1, diff) = vireo_base::optimal_match(&flat0, &flat1, Some(1), true)?;
+    let diff = diff?;
     let mut matched = ndarray::Array2::<f64>::zeros((idx0.len(), idx1.len()));
     for (i, &d0) in idx0.iter().enumerate() {
         for (j, &d1) in idx1.iter().enumerate() {
@@ -1369,10 +938,17 @@ pub fn snp_gene_match(
         .map(|x| x.to_vec())
         .unwrap_or_else(|| vec![0, 1000, 10000, 100000]);
     let chroms = var_fixed_info.get("CHROM")?;
-    let pos: Vec<i64> = match var_fixed_info.get("POS") {
-        Some(v) => v.iter().filter_map(|x| x.parse().ok()).collect(),
-        _ => return None,
-    };
+    let pos: Vec<i64> = var_fixed_info
+        .get("POS")?
+        .iter()
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
+    if [gene_df.start.len(), gene_df.stop.len(), gene_df.gene.len()]
+        .iter()
+        .any(|&n| n != gene_df.chrom.len())
+    {
+        return None;
+    }
     if pos.len() != chroms.len() {
         return None;
     }
@@ -1396,13 +972,13 @@ pub fn snp_gene_match(
         let mut flag = gaps.len() as i64;
         for (k, gap) in gaps.iter().enumerate() {
             flag = k as i64;
-            let mut candidates = Vec::<(usize, i64)>::new();
+            let mut candidates = Vec::<(usize, i128)>::new();
             for &gi in &gene_use {
-                let dist1 = gene_start[gi] - pos_i;
-                let dist2 = gene_stop[gi] - pos_i;
+                let dist1 = i128::from(gene_start[gi]) - i128::from(pos_i);
+                let dist2 = i128::from(gene_stop[gi]) - i128::from(pos_i);
                 let sign = dist1.signum() * dist2.signum();
                 let dist = sign * dist1.abs().min(dist2.abs());
-                if dist < *gap {
+                if dist < i128::from(*gap) {
                     candidates.push((gi, dist));
                 }
             }
@@ -1411,8 +987,7 @@ pub fn snp_gene_match(
                     let nearest = candidates
                         .into_iter()
                         .min_by_key(|(_, dist)| *dist)
-                        .map(|(gi, _)| gi)
-                        .unwrap();
+                        .map(|(gi, _)| gi)?;
                     idx_chrom = vec![nearest];
                 } else {
                     idx_chrom = candidates.into_iter().map(|(gi, _)| gi).collect();
@@ -1436,7 +1011,24 @@ pub fn snp_gene_match(
 
 #[cfg(test)]
 mod tests {
-    use super::GenoINFO_maker;
+    use super::*;
+
+    #[test]
+    fn complete_and_partial_genotypes() {
+        let codes = [
+            "0/0", "0|1", "1/0", "1/1", "./.", ".|.", ".", "0/.", "./1", ".|0", "1|.",
+        ];
+        let calls = parse_donor_GPb(&[codes.map(String::from).to_vec()], "GT", 0.0).unwrap();
+        for (i, index) in [0, 1, 1, 2].into_iter().enumerate() {
+            assert_eq!(calls[[0, i, index]], 1.0);
+        }
+        for i in 4..codes.len() {
+            for j in 0..3 {
+                assert_eq!(calls[[0, i, j]], 1.0 / 3.0);
+            }
+        }
+    }
+
     use ndarray::array;
 
     #[test]
@@ -1447,5 +1039,94 @@ mod tests {
         assert_eq!(info["PL"][0][0], "100,0,100");
         assert_eq!(info["AD"][0][0], "2");
         assert_eq!(info["DP"][0][0], "4");
+    }
+
+    #[test]
+    fn sparse_fields_are_reordered_and_trailing_values_optional() {
+        let rows = vec![
+            vec!["AD:DP".into(), "2".into(), ".".into()],
+            vec!["DP:AD".into(), ".".into(), "9:4".into()],
+        ];
+        let (info, _) = parse_sample_info(&rows, true, None).unwrap();
+        assert_eq!(info.string_vecs["AD"], ["2", "4"]);
+        assert_eq!(info.string_vecs["DP"], [".", "9"]);
+        let counts = read_sparse_GeneINFO(&info, None, None).unwrap();
+        assert_eq!(counts["DP"].to_dense(), array![[0.0, 0.0], [0.0, 9.0]]);
+        let (dense, _) = parse_sample_info(&rows, false, None).unwrap();
+        assert_eq!(dense.string_matrices["DP"][0], [".", "."]);
+        assert!(parse_sample_info(&[vec![]], true, None).is_none());
+        assert!(parse_sample_info(&[rows[0].clone(), vec!["AD:DP".into()]], false, None).is_none());
+        assert!(read_sparse_GeneINFO(&info, None, Some(&[i64::MIN, 0])).is_none());
+        let mut malformed = info;
+        malformed.i64_vecs.insert("indptr".into(), vec![0, 4, 2]);
+        assert!(read_sparse_GeneINFO(&malformed, None, None).is_none());
+    }
+
+    #[test]
+    fn checked_text_and_gzip_readers_preserve_format_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("input.vcf");
+        let out = dir.path().join("out.vcf.gz");
+        let header = "##FORMAT=<ID=GTX,Number=1,Type=String,Description=\"extra\">\r\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts\r\n";
+        let record = "1\t1\t.\tA\tC\t.\t.\t.\tGT:DP\t./1";
+        std::fs::write(&plain, format!("{header}{record}")).unwrap();
+        let load = |p: &std::path::Path| load_VCF(p.to_str().unwrap(), false, true, false, None);
+        let mut data = load(&plain).unwrap();
+        let write =
+            |v: &VcfData| write_VCF(out.to_str().unwrap(), v, Some(&["GT".into(), "DP".into()]));
+        write(&data).unwrap();
+        let read = load(&out).unwrap();
+        let path = out.to_str().unwrap();
+        assert!(match_VCF_samples(path, path, "PL", "PL").is_none());
+        assert_eq!(read.geno_info, data.geno_info);
+        assert!(read.comments.contains(&data.comments[0]));
+        let mut saved = std::fs::read(&out).unwrap();
+        data.fixed_info.remove("ID");
+        assert!(write(&data).is_none());
+        assert_eq!(saved, std::fs::read(&out).unwrap());
+        saved.pop();
+        std::fs::write(&out, saved).unwrap();
+        assert!(load(&out).is_none());
+        for malformed in [
+            format!("{header}1\t1").into_bytes(),
+            format!("{header}{record}\textra").into_bytes(),
+            vec![0xff],
+        ] {
+            std::fs::write(&plain, malformed).unwrap();
+            assert!(load(&plain).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_probabilities_and_shapes_return_none() {
+        for code in ["1,2,x,0", "NaN,0,1", "1,-1,0"] {
+            assert!(parse_GT_code(code, "GP").is_none());
+        }
+        assert!(parse_GT_code("2/0", "GT").is_none());
+        assert!(parse_donor_GPb(&[vec!["0/1".into()]], "GT", f64::NAN).is_none());
+        assert!(GenoINFO_maker(
+            &array![[[0.0, 0.0, 0.0, 1.0]]],
+            &array![[1.]],
+            &array![[1.]]
+        )
+        .is_none());
+        let mut genes = GeneData {
+            chrom: vec!["1".into()],
+            ..Default::default()
+        };
+        let fixed = BTreeMap::from([
+            ("CHROM".into(), vec!["1".into()]),
+            ("POS".into(), vec![i64::MAX.to_string()]),
+        ]);
+        assert!(snp_gene_match(&fixed, &genes, None, false, None, false).is_none());
+        genes.start.push(i64::MIN);
+        genes.stop.push(0);
+        genes.gene.push("X".into());
+        assert_eq!(
+            snp_gene_match(&fixed, &genes, None, false, None, false)
+                .unwrap()
+                .1,
+            [4]
+        );
     }
 }

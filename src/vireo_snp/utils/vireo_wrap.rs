@@ -7,8 +7,6 @@ use crate::vireo_snp::utils::vireo_model::Vireo;
 use ndarray::{Array2, Array3};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-#[cfg(feature = "parallel")]
-use rayon::prelude::*;
 
 /// Aggregated outputs from [`vireo_wrap`].
 ///
@@ -169,9 +167,33 @@ pub fn vireo_wrap(
     if n_donor_base == 0 || n_init == 0 {
         return None;
     }
-    let mut n_donor_use = n_donor_base + n_extra_donor;
+    let mut n_donor_use = n_donor_base.checked_add(n_extra_donor)?;
+    if std::alloc::Layout::array::<Vireo>(n_init).is_err()
+        || max_iter_init_usize == 0
+        || !matches!(extra_donor_mode_str, None | Some("size" | "distance"))
+    {
+        return None;
+    }
+    vireo_base::check_shape(&[n_init.checked_add(2)?])?;
+    let expanded;
+    let gt_prior_arr = if let Some(gt) = gt_prior_arr {
+        if gt.shape()[1] == 0 || gt.shape()[2] != n_gt_usize {
+            return None;
+        }
+        if gt.shape()[0] == ad_arr.nrows() {
+            Some(gt)
+        } else {
+            vireo_base::check_shape(&[ad_arr.nrows(), gt.shape()[1], n_gt_usize])?;
+            expanded = gt
+                .broadcast((ad_arr.nrows(), gt.shape()[1], n_gt_usize))?
+                .to_owned();
+            Some(&expanded)
+        }
+    } else {
+        None
+    };
     let gt_prior_use: Option<Array3<f64>> = if let Some(gt) = gt_prior_arr {
-        if n_donor_use <= gt.shape()[1] {
+        if n_donor_use <= gt.shape()[1] && n_extra_donor == 0 {
             n_donor_use = gt.shape()[1];
             Some(gt.clone())
         } else {
@@ -185,60 +207,20 @@ pub fn vireo_wrap(
     // `random_seed` apart; `random_seed + im` would share nearly all of them.
     let mut seed_rng = StdRng::seed_from_u64(random_seed.unwrap_or(0));
     let seeds: Vec<u64> = (0..n_init + 2).map(|_| seed_rng.gen()).collect();
-    #[cfg(feature = "parallel")]
-    let mut models: Vec<Vireo> = if nproc > 1 && n_init > 1 {
-        (0..n_init)
-            .into_par_iter()
-            .map(|im| {
-                fit_initial_model(
-                    &counts,
-                    gt_prior_use.as_ref(),
-                    n_donor_use,
-                    n_gt_usize,
-                    learn_gt_bool,
-                    ase_mode_bool,
-                    fix_beta_sum_bool,
-                    max_iter_init_usize,
-                    delay_fit_theta_usize,
-                    seeds[im],
-                )
-            })
-            .collect::<Option<Vec<_>>>()?
-    } else {
-        (0..n_init)
-            .map(|im| {
-                fit_initial_model(
-                    &counts,
-                    gt_prior_use.as_ref(),
-                    n_donor_use,
-                    n_gt_usize,
-                    learn_gt_bool,
-                    ase_mode_bool,
-                    fix_beta_sum_bool,
-                    max_iter_init_usize,
-                    delay_fit_theta_usize,
-                    seeds[im],
-                )
-            })
-            .collect::<Option<Vec<_>>>()?
-    };
-    #[cfg(not(feature = "parallel"))]
-    let mut models: Vec<Vireo> = (0..n_init)
-        .map(|im| {
-            fit_initial_model(
-                &counts,
-                gt_prior_use.as_ref(),
-                n_donor_use,
-                n_gt_usize,
-                learn_gt_bool,
-                ase_mode_bool,
-                fix_beta_sum_bool,
-                max_iter_init_usize,
-                delay_fit_theta_usize,
-                seeds[im],
-            )
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let mut models = vireo_base::map_jobs(n_init, nproc, |im| {
+        fit_initial_model(
+            &counts,
+            gt_prior_use.as_ref(),
+            n_donor_use,
+            n_gt_usize,
+            learn_gt_bool,
+            ase_mode_bool,
+            fix_beta_sum_bool,
+            max_iter_init_usize,
+            delay_fit_theta_usize,
+            seeds[im],
+        )
+    })?;
     let elbo_all: Vec<f64> = models
         .iter()
         .map(|m| *m.elbo_.last().unwrap_or(&f64::NEG_INFINITY))
@@ -277,7 +259,7 @@ pub fn vireo_wrap(
         model = next;
     }
     if let Some(gt_prior) = gt_prior_arr {
-        if n_donor_base < gt_prior.shape()[1] {
+        if n_donor_base < gt_prior.shape()[1] && model.n_donor == gt_prior.shape()[1] {
             let mut donor_idx: Vec<usize> = (0..model.id_prob.ncols()).collect();
             donor_idx.sort_by(|&a, &b| {
                 let sa = model.id_prob.column(a).sum();
@@ -304,13 +286,13 @@ pub fn vireo_wrap(
             )?;
             next.fit_counts(&counts, 200, 20, None, 0, false)?;
             model = next;
-        } else if n_donor_base > gt_prior.shape()[1] {
+        } else if n_donor_base > gt_prior.shape()[1] || n_extra_donor > 0 {
             let mut gt_prior_use = model.gt_prob.clone();
             let ref_gt = flatten_gt_by_donor(gt_prior);
             let new_gt = flatten_gt_by_donor(&gt_prior_use);
-            let (_, idx, _) = vireo_base::optimal_match(&ref_gt, &new_gt, Some(1), false)?;
+            let (prior_idx, idx, _) = vireo_base::optimal_match(&ref_gt, &new_gt, Some(1), false)?;
             for v in 0..gt_prior.shape()[0] {
-                for (prior_d, &target_d) in idx.iter().enumerate() {
+                for (&prior_d, &target_d) in prior_idx.iter().zip(&idx) {
                     for g in 0..gt_prior.shape()[2] {
                         gt_prior_use[[v, target_d, g]] = gt_prior[[v, prior_d, g]];
                     }
@@ -341,7 +323,7 @@ pub fn vireo_wrap(
             model = next;
         }
     }
-    let (doublet_prob, id_prob, doublet_llr) = if check_doublet {
+    let (doublet_prob, id_prob, doublet_llr) = if check_doublet && model.n_donor > 1 {
         match vireo_doublet::predict_doublet(
             &model.gt_prob,
             &model.beta_mu,
@@ -362,7 +344,10 @@ pub fn vireo_wrap(
             _ => return None,
         }
     } else {
-        let pairs = n_donor_base * (n_donor_base - 1) / 2;
+        let pairs = model.n_donor.checked_mul(model.n_donor - 1)? / 2;
+        if pairs > 0 {
+            vireo_base::check_shape(&[ad_arr.ncols(), pairs])?;
+        }
         (
             Array2::<f64>::zeros((ad_arr.ncols(), pairs)),
             model.id_prob.clone(),
@@ -408,4 +393,65 @@ pub fn vireo_wrap(
         lb_list: elbo_all,
         lb_doublet: *model.elbo_.last().unwrap_or(&0.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extra_donors_with_larger_reference_panel() {
+        let ad = CountMatrix::from(&ndarray::array![[0., 1.], [2., 0.]]);
+        let prior = ndarray::array![[[0.9, 0.1], [0.1, 0.9], [0.5, 0.5]]];
+        let res = vireo_wrap(
+            &ad,
+            &ad,
+            Some(&prior),
+            Some(2),
+            true,
+            2,
+            None,
+            false,
+            2,
+            0,
+            1,
+            None,
+            false,
+            2,
+            false,
+            false,
+            2,
+        )
+        .unwrap();
+        assert_eq!(res.gt_prob.dim(), (2, 2, 2));
+        assert_eq!(res.doublet_prob.dim(), (2, 1));
+        assert_eq!(res.id_prob.dim(), (2, 2));
+    }
+
+    #[test]
+    fn one_donor_skips_doublet_fitting() {
+        let ad = CountMatrix::from(&ndarray::array![[0., 1.], [2., 0.]]);
+        let res = vireo_wrap(
+            &ad,
+            &ad,
+            None,
+            Some(1),
+            true,
+            1,
+            None,
+            true,
+            1,
+            0,
+            0,
+            None,
+            false,
+            1,
+            false,
+            false,
+            3,
+        )
+        .unwrap();
+        assert_eq!(res.id_prob, Array2::<f64>::ones((2, 1)));
+        assert_eq!(res.doublet_prob.dim(), (2, 0));
+        assert_eq!(res.doublet_llr, [0., 0.]);
+    }
 }

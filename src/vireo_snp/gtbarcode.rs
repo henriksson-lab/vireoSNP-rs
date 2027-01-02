@@ -18,7 +18,7 @@ use crate::vireo_snp::utils::vireo_base;
 #[cfg(feature = "cli")]
 use ndarray::Array2;
 #[cfg(feature = "cli")]
-use std::fs::{self, File};
+use std::fs;
 #[cfg(feature = "cli")]
 use std::io::Write;
 #[cfg(feature = "cli")]
@@ -35,12 +35,13 @@ use std::path::Path;
 /// Returns a message for the user on any argument, input or output error.
 #[cfg(feature = "cli")]
 pub fn run_cli(args: &[String]) -> Result<(), String> {
+    let args = &cli_args::split_equals(args)?[..];
     let mut vcf_file = None;
     let mut out_file = None;
     let mut geno_tag = "GT".to_string();
     let mut no_homo_alt = false;
     let mut no_plot = false;
-    let mut fig_size = (4.0, 2.0);
+    let mut fig_size: (f64, f64) = (4.0, 2.0);
     let mut fig_format = base_plot::default_plot_format().to_string();
     let mut rand_seed = None;
     let mut i = 0;
@@ -64,6 +65,19 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    if ![fig_size.0, fig_size.1]
+        .iter()
+        .all(|n| n.is_finite() && *n > 0.0)
+    {
+        return Err("--figSize requires two positive finite numbers".into());
+    }
+    let plot = cfg!(feature = "plotting") && !no_plot;
+    if plot
+        && !fig_format.eq_ignore_ascii_case("svg")
+        && !(cfg!(feature = "plotting-pdf") && fig_format.eq_ignore_ascii_case("pdf"))
+    {
+        return Err(format!("unsupported figure format {fig_format}"));
+    }
     let vcf_file = vcf_file.ok_or("need genotype data in vcf file (--vcfFile)")?;
     let out_file = out_file.unwrap_or_else(|| {
         let parent = Path::new(&vcf_file)
@@ -71,10 +85,6 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| Path::new("."));
         parent.join("GTbarcode.tsv").to_string_lossy().into_owned()
     });
-    if let Some(parent) = Path::new(&out_file).parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
     let donor_vcf = vcf_utils::load_VCF(&vcf_file, true, true, false, None)
         .ok_or_else(|| format!("failed to read VCF {vcf_file}"))?;
     let geno = donor_vcf
@@ -91,6 +101,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         .get("INFO")
         .cloned()
         .unwrap_or_else(|| vec![String::new(); var_ids.len()]);
+    if sample_ids.is_empty()
+        || info.len() != var_ids.len()
+        || donor_gpb.shape()[0] != var_ids.len()
+        || donor_gpb.shape()[1] != sample_ids.len()
+        || donor_gpb.shape()[2] == 0
+    {
+        return Err(format!("inconsistent table dimensions in {vcf_file}"));
+    }
     let mut gt_vals = Array2::<f64>::zeros((donor_gpb.shape()[0], donor_gpb.shape()[1]));
     for v in 0..donor_gpb.shape()[0] {
         for d in 0..donor_gpb.shape()[1] {
@@ -101,13 +119,22 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut keep = Vec::new();
     let mut dp_values = Vec::new();
     for (idx, text) in info.iter().enumerate() {
+        let count = |v: &str| {
+            if v == "." {
+                return Ok(0.0);
+            }
+            v.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or_else(|| format!("invalid count {v} in {vcf_file} at variant {}", idx + 1))
+        };
         let mut dp = 0.0;
         let mut oth = 0.0;
         for field in text.split(';') {
             if let Some(v) = field.strip_prefix("DP=") {
-                dp = v.parse().unwrap_or(0.0);
+                dp = count(v)?;
             } else if let Some(v) = field.strip_prefix("OTH=") {
-                oth = v.parse().unwrap_or(0.0);
+                oth = count(v)?;
             }
         }
         let max_gt = gt_vals
@@ -115,7 +142,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             .iter()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
-        if dp > 20.0 && (dp == 0.0 || oth / dp < 0.05) && (!no_homo_alt || max_gt < 2.0) {
+        if dp > 20.0 && oth / dp < 0.05 && (!no_homo_alt || max_gt < 2.0) {
             keep.push(idx);
             dp_values.push(dp);
         }
@@ -134,10 +161,23 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         variant_select::variant_select(&gt_use, Some(&dp_values), seed)
             .ok_or("failed to select variants")?;
     if entropy < (sample_ids.len() as f64).log2() - 1e-9 {
-        eprintln!("Warning: the variants can't distinguish all samples.");
+        cli_args::warning("the variants can't distinguish all samples.");
     }
     let write_error = |e: std::io::Error| format!("cannot write {out_file}: {e}");
-    let mut f = File::create(&out_file).map_err(write_error)?;
+    let dst = Path::new(&out_file);
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(write_error)?;
+    let plot = plot && !variant_set.is_empty();
+    let mut outputs = vec![dst.to_owned()];
+    if plot {
+        outputs.push(dst.with_extension(&fig_format));
+    }
+    crate::vireo_snp::vireo::check_output_paths(&[vcf_file.into()], &outputs)
+        .map_err(write_error)?;
+    let mut f = tempfile::NamedTempFile::new_in(parent).map_err(write_error)?;
     let mut header = vec!["variants".to_string()];
     header.extend(sample_ids.iter().cloned());
     writeln!(f, "{}", header.join("\t")).map_err(write_error)?;
@@ -145,7 +185,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         let values: Vec<String> = gt_use.row(i).iter().map(|v| format!("{v:.0}")).collect();
         writeln!(f, "{}\t{}", var_use[i], values.join("\t")).map_err(write_error)?;
     }
-    if cfg!(feature = "plotting") && !no_plot {
+    f.flush().map_err(write_error)?;
+    if plot {
         let selected_vars: Vec<String> = variant_set.iter().map(|&i| var_use[i].clone()).collect();
         base_plot::save_minicode_plot(
             &out_file,
@@ -157,6 +198,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         )
         .ok_or_else(|| format!("failed to plot the barcode as {fig_format}"))?;
     }
+    f.persist(dst).map_err(|e| write_error(e.error))?;
     Ok(())
 }
 
@@ -179,4 +221,20 @@ Usage: GTbarcode [options]
 #[cfg(feature = "cli")]
 pub fn main() {
     cli_args::run_program("GTbarcode", USAGE, run_cli);
+}
+
+#[cfg(all(test, feature = "cli"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_invalid_figure_sizes_and_incomplete_options() {
+        for value in ["NaN,1", "1,0", "3,2,1", "3,inf"] {
+            assert!(run_cli(&[format!("--figSize={value}")])
+                .unwrap_err()
+                .contains("--figSize"));
+        }
+        assert!(run_cli(&["-i".into(), "-o".into()])
+            .unwrap_err()
+            .contains("missing value"));
+    }
 }

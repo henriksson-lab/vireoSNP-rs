@@ -20,6 +20,42 @@ pub struct VireoBulk {
     pub theta: Array1<f64>,
 }
 
+fn valid_weights(weights: &Array1<f64>) -> bool {
+    weights.iter().all(|v| (0.0..=1.0).contains(v)) && (weights.sum() - 1.).abs() < 1e-6
+}
+
+fn valid_inputs(
+    ad: &Array1<f64>,
+    dp: &Array1<f64>,
+    gt: &Array3<f64>,
+    psi: &Array1<f64>,
+    theta: &Array1<f64>,
+) -> bool {
+    gt.dim() == (ad.len(), psi.len(), theta.len())
+        && ad.len() == dp.len()
+        && !gt.is_empty()
+        && ad
+            .iter()
+            .zip(dp)
+            .all(|(&a, &d)| a >= 0. && a <= d && d.is_finite())
+        && theta.iter().all(|v| (0.0..=1.0).contains(v))
+        && gt.iter().all(|v| (0.0..=1.0).contains(v))
+        && gt
+            .lanes(ndarray::Axis(2))
+            .into_iter()
+            .all(|lane| (lane.sum() - 1.).abs() < 1e-6)
+        && valid_weights(psi)
+}
+
+// At a fitted boundary, an unobserved outcome contributes zero even at p=0.
+fn log_term(count: f64, p: f64) -> f64 {
+    if count == 0. {
+        0.
+    } else {
+        count * p.ln()
+    }
+}
+
 impl VireoBulk {
     /// Initialise the model with `n_donor` donors and `n_gt` genotype categories.
     ///
@@ -34,6 +70,7 @@ impl VireoBulk {
         psi_init: Option<Array1<f64>>,
         theta_init: Option<Array1<f64>>,
     ) -> Option<()> {
+        super::vireo_base::check_shape(&[n_donor, n_gt])?;
         self.n_gt = n_gt;
         self.n_donor = n_donor;
         let mut rng = StdRng::seed_from_u64(0);
@@ -44,12 +81,12 @@ impl VireoBulk {
         let psi_sum = psi.sum();
         psi /= psi_sum;
         self.psi = match psi_init {
-            Some(x) if x.len() == n_donor => x,
+            Some(x) if x.len() == n_donor && valid_weights(&x) => x,
             None => psi,
             _ => return None,
         };
         self.theta = match theta_init {
-            Some(x) if x.len() == n_gt => x,
+            Some(x) if x.len() == n_gt && x.iter().all(|v| (0.0..=1.0).contains(v)) => x,
             None if n_gt == 3 => Array1::from(vec![0.01, 0.5, 0.99]),
             None => {
                 let mut theta = Array1::<f64>::zeros(n_gt);
@@ -91,14 +128,20 @@ impl VireoBulk {
         _model: Option<&str>,
         _verbose: bool,
     ) -> Option<()> {
-        if ad.len() != dp.len() || gt_prob.shape()[0] != ad.len() {
+        if max_iter == 0
+            || !epsilon_conv.is_finite()
+            || epsilon_conv < 0.
+            || self.n_donor != self.psi.len()
+            || self.n_gt != self.theta.len()
+            || !valid_inputs(ad, dp, gt_prob, &self.psi, &self.theta)
+            || !dp.iter().any(|&v| v > 0.)
+        {
             return None;
         }
         let bd = dp - ad;
         let mut psi = self.psi.clone();
         let mut theta = self.theta.clone();
-        let mut log_lik = vec![0.0; max_iter];
-        let mut last = 0usize;
+        let mut log_lik = Vec::<f64>::new();
         for it in 0..max_iter {
             let mut theta_mat =
                 ndarray::Array2::<f64>::zeros((gt_prob.shape()[0], gt_prob.shape()[1]));
@@ -121,8 +164,16 @@ impl VireoBulk {
                     s0 += z0[[v, d]];
                 }
                 for d in 0..theta_mat.ncols() {
-                    z1[[v, d]] /= s1;
-                    z0[[v, d]] /= s0;
+                    if s1 > 0. {
+                        z1[[v, d]] /= s1;
+                    } else if ad[v] > 0. {
+                        return None;
+                    }
+                    if s0 > 0. {
+                        z0[[v, d]] /= s0;
+                    } else if bd[v] > 0. {
+                        return None;
+                    }
                 }
             }
             let mut psi_raw = Array1::<f64>::zeros(psi.len());
@@ -147,7 +198,13 @@ impl VireoBulk {
                         theta_s2[g] += bd[v] * gt_z0;
                     }
                 }
-                theta = &theta_s1 / (&theta_s1 + &theta_s2);
+                // Unrepresented categories have no new information.
+                for g in 0..theta.len() {
+                    let total = theta_s1[g] + theta_s2[g];
+                    if total > 0. {
+                        theta[g] = theta_s1[g] / total;
+                    }
+                }
             }
             let mut theta_vct = Array1::<f64>::zeros(ad.len());
             for v in 0..ad.len() {
@@ -159,10 +216,14 @@ impl VireoBulk {
                     theta_vct[v] += donor_theta * psi[d];
                 }
             }
-            log_lik[it] = (0..ad.len())
-                .map(|v| ad[v] * theta_vct[v].ln() + bd[v] * (1.0 - theta_vct[v]).ln())
-                .sum();
-            last = it;
+            log_lik.push(
+                (0..ad.len())
+                    .map(|v| log_term(ad[v], theta_vct[v]) + log_term(bd[v], 1. - theta_vct[v]))
+                    .sum(),
+            );
+            if !log_lik[it].is_finite() {
+                return None;
+            }
             if it > min_iter
                 && log_lik[it] >= log_lik[it - 1]
                 && log_lik[it] - log_lik[it - 1] < epsilon_conv
@@ -172,15 +233,15 @@ impl VireoBulk {
         }
         self.psi = psi;
         self.theta = theta;
-        self.log_lik = log_lik[last];
-        self.log_lik_all = log_lik[..=last].to_vec();
+        self.log_lik = *log_lik.last()?;
+        self.log_lik_all = log_lik;
         Some(())
     }
 
     /// Likelihood-ratio test of the fitted `psi` against a null hypothesis.
     ///
     /// Delegates to [`LikRatio_test`] using the model's current `psi` and
-    /// `theta`. `ad`, `dp`, and `gt_prob` should match those used in [`fit`].
+    /// `theta`. `ad`, `dp`, and `gt_prob` should match those used in [`Self::fit`].
     pub fn LR_test(
         &self,
         psi_null: &Array1<f64>,
@@ -220,11 +281,10 @@ pub fn LikRatio_test(
     theta: &Array1<f64>,
     log: bool,
 ) -> Option<(f64, f64)> {
-    if psi.len() != psi_null.len()
-        || ad.len() != dp.len()
-        || gt_prob.shape()[0] != ad.len()
-        || gt_prob.shape()[1] != psi.len()
-        || gt_prob.shape()[2] != theta.len()
+    if psi.len() < 2
+        || psi.len() != psi_null.len()
+        || !valid_weights(psi_null)
+        || !valid_inputs(ad, dp, gt_prob, psi, theta)
     {
         return None;
     }
@@ -240,7 +300,7 @@ pub fn LikRatio_test(
                 }
                 theta_vct += donor_theta * psi_use[d];
             }
-            log_lik[which] += ad[v] * theta_vct.ln() + bd[v] * (1.0 - theta_vct).ln();
+            log_lik[which] += log_term(ad[v], theta_vct) + log_term(bd[v], 1. - theta_vct);
         }
     }
     let lr = 2.0 * (log_lik[0] - log_lik[1]);
@@ -249,7 +309,46 @@ pub fn LikRatio_test(
         Ok(chi2) => chi2,
         Err(_) => return None,
     };
-    let p = 1.0 - chi2.cdf(lr);
+    if lr.is_nan() {
+        return None;
+    }
+    let p = chi2.sf(lr);
     let p = if log { p.ln() } else { p };
     Some((lr, p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::array;
+
+    #[test]
+    fn boundaries_and_missing_genotypes_preserve_finite_fit() {
+        let mut m = VireoBulk::default();
+        m.__init__(1, 3, None, None).unwrap();
+        let ad = array![0., 3.];
+        let dp = array![2., 3.];
+        let gt = array![[[1., 0., 0.]], [[0., 0., 1.]]];
+        m.fit(&ad, &dp, &gt, 3, 3, 0., true, 0, None, false)
+            .unwrap();
+        assert_eq!(m.theta, array![0., 0.5, 1.]);
+        assert_eq!(m.log_lik_all, [0.; 3]);
+        assert!(m
+            .fit(&ad, &dp, &gt, 0, 0, 0., true, 0, None, false)
+            .is_none());
+        assert!(m
+            .fit(
+                &ad,
+                &dp,
+                &Array3::ones((2, 2, 2)),
+                1,
+                0,
+                0.,
+                true,
+                0,
+                None,
+                false
+            )
+            .is_none());
+    }
 }

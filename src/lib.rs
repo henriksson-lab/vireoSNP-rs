@@ -1,4 +1,5 @@
-#![allow(dead_code, non_snake_case, unused_variables)]
+#![forbid(unsafe_code)]
+#![allow(non_snake_case)]
 #![allow(clippy::too_many_arguments)]
 
 #[cfg(feature = "cli")]

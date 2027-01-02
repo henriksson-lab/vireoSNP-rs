@@ -1,7 +1,8 @@
 # vireosnp-rs
 
-Faithful Rust translation of `vireoSNP`, commit  `e3654633f7663732572c03c5dcf9fb00ec43b653`
+Rust translation of [vireoSNP 0.5.9](https://github.com/single-cell-genetics/vireo/tree/fca4f2c0c724e1964e7fbaad118ebd49319fbbc7), including upstream changes through `fca4f2c`.
 
+* 2027-01-02 — 0.2.0 supports single donors, shared priors and partially missing genotype calls. Checked sparse access, input parsing and output handling. See [changes](CHANGELOG.md), [upstream issues](UPSTREAM_BUGS.md) and [differences](DEVIATIONS.md).
 * 2026-08-01: CI added; fixed hdf5 dep
 * 2026-05-10: Possibly working, near 4x faster primarily due to differences in VCF parsing. May add support for more compact file formats in the future. Be vigilant to early translation errors
 
@@ -25,7 +26,7 @@ Add the crate with default features disabled:
 
 ```toml
 [dependencies]
-vireosnp-rs = { version = "0.1", default-features = false }
+vireosnp-rs = { git = "https://github.com/henriksson-lab/vireoSNP-rs.git", default-features = false }
 ```
 
 The high-level API covers the main Vireo workflow:
@@ -66,40 +67,30 @@ The Rust library name is `vireosnp_rs`, matching the package name `vireosnp-rs`.
 Lower-level translated functions remain available under `vireosnp_rs::vireo_snp::utils` for audit-oriented or custom workflows. The main one is `vireo_wrap`, which is the translated fitting engine called by the high-level API and the `vireoSNP` command.
 
 ```rust
-use ndarray::Array2;
-use vireosnp_rs::{vireo_snp::utils::vireo_wrap, Result};
+use ndarray::array;
+use vireosnp_rs::{vireo_snp::utils::{count_matrix::CountMatrix, vireo_wrap}, Result, VireoError};
 
 fn main() -> Result<()> {
-    // AD and DP are variant-by-cell matrices.
-    let ad = Array2::<f64>::zeros((100, 20));
-    let dp = Array2::<f64>::zeros((100, 20));
-
+    // Rows are variants, columns are cells.
+    let ad = CountMatrix::from(&array![[0., 4., 1.], [3., 0., 3.]]);
+    let dp = CountMatrix::from(&array![[5., 4., 5.], [3., 5., 4.]]);
     let result = vireo_wrap::vireo_wrap(
-        &ad,
-        &dp,
-        None,             // optional GT prior: variants x donors x genotypes
-        Some(4),          // number of donors when no GT prior is supplied
-        true,             // learn GT
-        20,               // max EM iterations
-        Some(1),          // random seed
-        true,             // check doublets
-        20,               // doublet iterations
-        3,                // genotype states
-        0,                // extra donors
-        Some("distance"), // initial donor selection
-        false,            // no GT mode
-        4,                // nproc; requires the optional parallel feature for Rayon use
-        false,            // output donor-specific AD/DP
-        false,            // check ambient RNA
-        3,                // number of initial models
-    )?;
+        &ad, &dp, None, Some(2), true, // two donors, learn genotypes
+        3, Some(1), true,             // three starts, seed, check doublets
+        20, 3, 0, Some("distance"),   // initial iterations, theta delay, extra donors, selection
+        false, 1, false, false, 3,    // ambient, workers, ASE, fixed beta sum, genotype states
+    ).ok_or(VireoError::ModelFitFailed)?;
 
     println!("assignment matrix: {:?}", result.id_prob.dim());
     Ok(())
 }
 ```
 
-Use `vireo_wrap` directly when AD/DP matrices are already in memory. Use `fit(...)` or the CLI when reading cellSNP or vartrix output and writing the usual Vireo output files.
+When upgrading from 0.1, pass sparse `CountMatrix` values to the fitting functions.
+Handle the `Option` returned by `row` and `select_rows`. Input depths must be finite
+and satisfy `0 <= AD <= DP`. A single donor produces zero doublet columns.
+Output files are staged and replaced individually. A later write failure can
+leave a partially updated directory.
 
 ### Plotting
 
@@ -129,7 +120,7 @@ cargo run --example high_level -- cellSnp2bOutput donors.cellSNP.vcf.gz vireo_ou
 The command-line entry points are optional and are disabled by default. Install them with the `cli` feature:
 
 ```sh
-cargo install vireosnp-rs --features cli
+cargo install --git https://github.com/henriksson-lab/vireoSNP-rs.git --features cli
 ```
 
 Then run the translated entry points:
@@ -151,15 +142,25 @@ synth_pool \
   --outDir pooled
 ```
 
-`vireo_wrap` is not a separate command-line program. It is the library routine used by `vireoSNP` after input parsing. The current package mirrors the upstream entry points as separate binaries (`vireoSNP`, `GTbarcode`, and `synth_pool`); a single Rust binary with subcommands would also make sense, but would be a separate CLI design from the upstream-compatible names. The translated `synth_pool` command writes the pooled barcode tables but no pooled BAM file: BAM output is intentionally out of scope for this Rust translation. Figures are written as SVG (or PDF with the `plotting-pdf` feature), not PNG.
+`synth_pool` writes pooled barcode tables only. BAM rewriting and merging are unsupported.
+
+## Testing
+
+The integration tests use the original project's fixtures. On a fresh checkout run
+
+```sh
+git clone https://github.com/single-cell-genetics/vireo.git vireo
+git -C vireo checkout fca4f2c0c724e1964e7fbaad118ebd49319fbbc7
+python3 -m pip install numpy==2.4.2 scipy==1.15.2
+VIREO_REQUIRE_PYTHON=1 cargo test --features cli
+```
+
+The environment variable makes missing or failing Python comparisons fatal.
+Without it, the four Python probes can skip when dependencies are unavailable.
 
 ## Benchmarks
 
-Original benchmark baseline: upstream `vireoSNP` at commit
-`e3654633f7663732572c03c5dcf9fb00ec43b653`, run through the included Python
-benchmark script.
-
-### 2026-07-14 Public GSE96583 Rerun
+### 2027-01-02 • Public GSE96583 rerun
 
 The benchmark uses Kang et al. GSE96583/SRP102802, a public mixed-donor 10x PBMC demuxlet study. `SRR5398235` chr22 alignments were streamed
 from SRA with `sam-dump`; the SRA SAM records already include `CB` cell barcode
@@ -175,26 +176,33 @@ RUN=SRR5398235 REGION=22 \
   ROOT=/data/henriksson/github/pres/pres_rustification/.tmp/vireo_gse96583 \
   /data/henriksson/github/pres/pres_rustification/tools/prepare_gse96583_vireo_cellsnp.sh
 
+cargo build --release --example speed_rust
+export CELL_SNP_DIR=/data/henriksson/github/pres/pres_rustification/.tmp/vireo_gse96583/SRR5398235/cellsnp_chr22_covered50k
+BENCH_REPEATS=1 /usr/bin/time -v python3 benches/speed_python.py
 python3 /data/henriksson/github/pres/pres_rustification/tools/run_vireo_cellsnp_benchmark.py \
-  --cell-snp-dir /data/henriksson/github/pres/pres_rustification/.tmp/vireo_gse96583/SRR5398235/cellsnp_chr22_covered50k \
-  --out-dir /data/henriksson/github/pres/pres_rustification/.tmp/vireo_gse96583/SRR5398235/bench_compat \
-  --repeats 1
+  --vireo-repo "$PWD" --cell-snp-dir "$CELL_SNP_DIR" \
+  --out-dir "$(mktemp -d)" --repeats 1
 ```
 
-Unmodified upstream Python currently fails on this input with SciPy's `binom`
-dtype handling for sparse/dtyped AD/DP slices. The paired Python baseline below
-uses the same original vireo functions with a benchmark-local compatibility
-patch for `get_binom_coeff`/dense AD-DP slices so current SciPy can run.
+One process per implementation on Linux, Rust 0.2.0 release and Python 3.12
+with NumPy 2.4.2 and SciPy 1.15.2. Paths to the external preparation and
+comparison scripts above refer to the benchmark host.
 
-| Implementation | Status | Wall time | Max RSS | Notes |
-|---|---|---:|---:|---|
-| Rust | completed | 0.91 s | 255,468 KB | `BENCH_REPEATS=1` |
-| original Python | failed | 2.14 s | 381,204 KB | unmodified script, SciPy `binom` dtype error |
-| original Python compatibility baseline | completed | 1.96 s | 381,700 KB | original vireo functions with benchmark-local dtype patch |
+| Implementation | Status | Wall time | Peak RSS (KiB) |
+|---|---|---:|---:|
+| Rust | completed | 0.51 s | 29,440 |
+| Upstream Python, unchanged | SciPy binom TypeError | 1.81 s to failure | 380,932 |
+| Python with compatibility patch | completed | 1.79 s | 381,604 |
 
-Roll-up against the Python compatibility baseline: 2.15x original/Rust wall-time
-speedup and 0.67x Rust/Python peak RSS ratio.
+The compatibility harness converts small slices to dense integers and uses
+log gamma differences for the binomial coefficient. Rust completed the same
+task list in 29% of its wall time and used 7.7% of its peak RSS.
 
+This measures startup and file handling heavily. With no per-cell VCF in the
+prepared directory, both programs load the upstream cells.cellSNP.vcf.gz
+fixture for the VCF task. That step took 0.47 s in Rust and 0.85 s in Python.
+The 80 × 60 and 50 × 24 fitting slices have zero covered entries. These
+numbers do not establish a speedup for fitting a full dataset.
 
 ## Citation
 

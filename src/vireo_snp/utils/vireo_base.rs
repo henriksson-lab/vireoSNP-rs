@@ -3,6 +3,63 @@ use ndarray::{Array1, Array2, Array3, ArrayBase, Axis, Data, Dimension, RemoveAx
 use statrs::function::beta::ln_beta;
 use statrs::function::gamma::{digamma, ln_gamma};
 
+/// Collect independent jobs in index order, with at most the requested
+/// number of workers. Avoid modifying or initializing Rayon's global pool.
+pub(super) fn map_jobs<T: Send>(
+    jobs: usize,
+    workers: usize,
+    f: impl Fn(usize) -> Option<T> + Send + Sync,
+) -> Option<Vec<T>> {
+    if workers == 0 || std::alloc::Layout::array::<T>(jobs).is_err() {
+        return None;
+    }
+    #[cfg(feature = "parallel")]
+    if workers > 1 && jobs > 1 {
+        use rayon::prelude::*;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers.min(jobs))
+            .build()
+            .ok()?;
+        return pool.install(|| (0..jobs).into_par_iter().map(f).collect());
+    }
+    (0..jobs).map(f).collect()
+}
+
+/// KL for categorical distributions. A zero posterior contributes nothing,
+/// while a positive posterior outside the prior support has no finite bound.
+pub(super) fn categorical_kl<'a>(
+    p: impl Iterator<Item = &'a f64>,
+    q: impl Iterator<Item = &'a f64>,
+) -> Option<f64> {
+    p.zip(q).try_fold(0., |acc, (&p, &q)| {
+        if !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&q) {
+            None
+        } else if p == 0. {
+            Some(acc)
+        } else if q == 0. {
+            None
+        } else {
+            Some(acc + p * (p.ln() - q.ln()))
+        }
+    })
+}
+
+/// Reject zero dimensions and impossible f64 array layouts before allocation.
+pub(super) fn check_shape(shape: &[usize]) -> Option<()> {
+    let len = shape.iter().try_fold(1usize, |p, &d| p.checked_mul(d))?;
+    (len > 0 && std::alloc::Layout::array::<f64>(len).is_ok()).then_some(())
+}
+
+pub(super) fn validate_beta(mu: &Array2<f64>, sum: &Array2<f64>) -> Option<()> {
+    (mu.dim() == sum.dim()
+        && !mu.is_empty()
+        && mu
+            .iter()
+            .zip(sum)
+            .all(|(&m, &s)| s.is_finite() && m * s > 0. && (1. - m) * s > 0. && m > 0. && m < 1.))
+    .then_some(())
+}
+
 /// Result of [`optimal_match`]: row indices, matched column indices, and an
 /// optional difference matrix.
 type OptimalMatchResult = (Vec<usize>, Vec<usize>, Option<Array2<f64>>);
@@ -10,18 +67,18 @@ type OptimalMatchResult = (Vec<usize>, Vec<usize>, Option<Array2<f64>>);
 /// Solves a rectangular linear assignment problem on `cost` using the
 /// Hungarian algorithm, returning `(row_indices, col_indices)` of the
 /// minimum-cost assignment. Handles `rows > cols` by transposing.
-fn hungarian_minimize(cost: &Array2<f64>) -> (Vec<usize>, Vec<usize>) {
+fn hungarian_minimize(cost: &Array2<f64>) -> Option<(Vec<usize>, Vec<usize>)> {
     let rows = cost.nrows();
     let cols = cost.ncols();
     if rows == 0 || cols == 0 {
-        return (Vec::new(), Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
     if rows > cols {
         let transposed = cost.t().to_owned();
-        let (cols_as_rows, rows_as_cols) = hungarian_minimize(&transposed);
+        let (cols_as_rows, rows_as_cols) = hungarian_minimize(&transposed)?;
         let mut pairs: Vec<(usize, usize)> = rows_as_cols.into_iter().zip(cols_as_rows).collect();
         pairs.sort_by_key(|&(row, _)| row);
-        return pairs.into_iter().unzip();
+        return Some(pairs.into_iter().unzip());
     }
 
     // Hungarian algorithm for rectangular cost matrices with rows <= columns.
@@ -57,6 +114,9 @@ fn hungarian_minimize(cost: &Array2<f64>) -> (Vec<usize>, Vec<usize>) {
                     j1 = j;
                 }
             }
+            if !delta.is_finite() {
+                return None;
+            }
             for j in 0..=m {
                 if used[j] {
                     u[p[j]] += delta;
@@ -88,7 +148,7 @@ fn hungarian_minimize(cost: &Array2<f64>) -> (Vec<usize>, Vec<usize>) {
     }
     let idx0: Vec<usize> = (0..n).filter(|&i| assignment[i] != usize::MAX).collect();
     let idx1: Vec<usize> = idx0.iter().map(|&i| assignment[i]).collect();
-    (idx0, idx1)
+    Some((idx0, idx1))
 }
 
 /// Index of the largest value, the first one on ties (as NumPy's `argmax`).
@@ -111,6 +171,9 @@ pub(crate) fn argmax(values: impl IntoIterator<Item = f64>) -> usize {
 /// `binom(1000, 500)`, hence the `max_val` cap. Prefer [`logbincoeff`] for new
 /// code.
 pub fn get_binom_coeff(ad: &CountMatrix, dp: &CountMatrix, max_val: f64) -> Option<Vec<f64>> {
+    if max_val.is_nan() || max_val < 0. {
+        return None;
+    }
     Some(log_binom_coeffs(&AlleleCounts::new(ad, dp)?, max_val).collect())
 }
 
@@ -145,6 +208,9 @@ where
     }
     let mut out = n.to_owned();
     for ((out, n), k) in out.iter_mut().zip(n.iter()).zip(k.iter()) {
+        if !n.is_finite() || !k.is_finite() || *k < 0. || k > n {
+            return None;
+        }
         *out = ln_gamma(n + 1.0) - ln_gamma(k + 1.0) - ln_gamma(n - k + 1.0);
     }
     Some(out)
@@ -163,12 +229,29 @@ where
     if axis >= x.ndim() {
         return None;
     }
+    if x.len_of(Axis(axis)) == 0 {
+        return None;
+    }
     let sums = x.sum_axis(Axis(axis));
     let mut out = x.to_owned();
     for (mut lane, sum) in out.lanes_mut(Axis(axis)).into_iter().zip(sums.iter()) {
+        if !sum.is_finite() || *sum == 0. {
+            return None;
+        }
         lane.mapv_inplace(|v| v / *sum);
     }
     Some(out)
+}
+
+pub(super) fn normalize_weights<S, D>(x: &ArrayBase<S, D>) -> Option<ndarray::Array<f64, D>>
+where
+    S: Data<Elem = f64>,
+    D: Dimension + RemoveAxis,
+{
+    if x.iter().any(|&v| v < 0.) {
+        return None;
+    }
+    normalize(x, None)
 }
 
 /// Alias for [`normalize`] kept for parity with the Python API.
@@ -200,11 +283,17 @@ where
     if axis >= x.ndim() {
         return None;
     }
+    if x.len_of(Axis(axis)) == 0 {
+        return None;
+    }
     let maxes = x.map_axis(Axis(axis), |lane| {
         lane.iter().copied().fold(f64::NEG_INFINITY, f64::max)
     });
     let mut out = x.to_owned();
     for (mut lane, max_value) in out.lanes_mut(Axis(axis)).into_iter().zip(maxes.iter()) {
+        if !max_value.is_finite() || lane.iter().any(|v| v.is_nan()) {
+            return None;
+        }
         lane.mapv_inplace(|v| v - *max_value);
     }
     Some(out)
@@ -229,7 +318,11 @@ pub fn beta_entropy(
     _axis: Option<usize>,
 ) -> Option<Array1<f64>> {
     let q = x_prior.unwrap_or(x);
-    if x.ncols() != 2 || q.ncols() != 2 || x.nrows() != q.nrows() {
+    if !x.iter().chain(q).all(|&v| v.is_finite() && v > 0.)
+        || x.ncols() != 2
+        || q.ncols() != 2
+        || x.nrows() != q.nrows()
+    {
         return None;
     }
     let mut rv = Array1::<f64>::zeros(x.nrows());
@@ -257,7 +350,11 @@ pub fn beta_entropy(
 /// Both inputs must have two columns and the same number of rows; otherwise
 /// `None` is returned. For the plain entropy, call with `xp == xq`.
 pub fn _beta_cross_entropy(xp: &Array2<f64>, xq: &Array2<f64>) -> Option<Array1<f64>> {
-    if xp.ncols() != 2 || xq.ncols() != 2 || xp.nrows() != xq.nrows() {
+    if !xp.iter().chain(xq).all(|&v| v.is_finite() && v > 0.)
+        || xp.ncols() != 2
+        || xq.ncols() != 2
+        || xp.nrows() != xq.nrows()
+    {
         return None;
     }
     let mut rv = Array1::<f64>::zeros(xp.nrows());
@@ -327,11 +424,14 @@ pub fn optimal_match(
     return_delta: bool,
 ) -> Option<OptimalMatchResult> {
     let axis = axis.unwrap_or(1);
-    if axis > 1 {
+    if axis > 1 || x.shape()[1 - axis] != z.shape()[1 - axis] || x.shape()[1 - axis] == 0 {
         return None;
     }
     let n = if axis == 0 { x.nrows() } else { x.ncols() };
     let m = if axis == 0 { z.nrows() } else { z.ncols() };
+    if n > 0 && m > 0 {
+        check_shape(&[n, m])?;
+    }
     let mut diff = Array2::<f64>::zeros((n, m));
     for i in 0..n {
         for j in 0..m {
@@ -348,10 +448,13 @@ pub fn optimal_match(
                     count += 1;
                 }
             }
+            if !total.is_finite() {
+                return None;
+            }
             diff[[i, j]] = total / count as f64;
         }
     }
-    let (idx0, idx1) = hungarian_minimize(&diff);
+    let (idx0, idx1) = hungarian_minimize(&diff)?;
     Some((idx0, idx1, return_delta.then_some(diff)))
 }
 
@@ -379,7 +482,13 @@ pub fn donor_select(
     mode: Option<&str>,
 ) -> Option<Array2<f64>> {
     let mode = mode.unwrap_or("distance");
-    if id_prob.ncols() != gt_prob.shape()[1] {
+    if id_prob.ncols() != gt_prob.shape()[1]
+        || !matches!(mode, "size" | "distance")
+        || n_donor == 0
+        || n_donor > id_prob.ncols()
+        || gt_prob.is_empty()
+        || id_prob.is_empty()
+    {
         return None;
     }
     let gt = gt_prob;
@@ -391,6 +500,7 @@ pub fn donor_select(
         donor_idx.sort_by(|&a, &b| donor_cnt[b].total_cmp(&donor_cnt[a]));
     } else {
         let donors = gt.shape()[1];
+        check_shape(&[donors, donors])?;
         let mut gt_diff = Array2::<f64>::zeros((donors, donors));
         for i in 0..donors {
             for j in 0..donors {
@@ -401,6 +511,9 @@ pub fn donor_select(
                         total += (gt[[v, i, g]] - gt[[v, j, g]]).abs();
                         count += 1;
                     }
+                }
+                if !total.is_finite() {
+                    return None;
                 }
                 gt_diff[[i, j]] = total / count as f64;
             }
@@ -439,7 +552,26 @@ pub fn donor_select(
 
 #[cfg(test)]
 mod tests {
-    use super::argmax;
+    use super::*;
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn worker_limit_and_index_order() {
+        let got = map_jobs(8, 2, |i| Some((i, rayon::current_num_threads()))).unwrap();
+        assert_eq!(got, (0..8).map(|i| (i, 2)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn undefined_statistics_are_rejected() {
+        let x = ndarray::array![[0., 0.]];
+        assert!(categorical_kl([1., 0.].iter(), [0., 1.].iter()).is_none());
+        assert!(normalize(&x, None).is_none());
+        assert!(optimal_match(&x, &Array2::zeros((2, 2)), None, false).is_none());
+        assert!(optimal_match(&x, &ndarray::array![[f64::NAN, 0.]], None, false).is_none());
+        assert!(beta_entropy(&x, None, None).is_none());
+        assert!(_beta_cross_entropy(&x, &x).is_none());
+        assert!(donor_select(&Array3::zeros((1, 0, 2)), &Array2::zeros((1, 0)), 1, None).is_none());
+    }
 
     #[test]
     fn argmax_takes_the_first_of_equal_values() {

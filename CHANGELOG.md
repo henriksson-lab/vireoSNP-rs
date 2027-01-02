@@ -1,9 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2027-01-02
+
+Updated to vireoSNP commit `fca4f2c`. Single-donor fits skip pair prediction,
+partial GT calls use equal probabilities, and shared genotype priors broadcast
+across the full model. Tests cover the last score at convergence and at the iteration limit.
 
 ### Breaking
 
+- `CountMatrix::row` and `select_rows` return `Option`. Invalid indices return
+  `None`. Model fitting rejects non-finite, negative and inconsistent counts.
+- Plot writers return `None` if no plotting backend is enabled.
 - **Read counts are sparse.** Functions that took full `Array2<f64>` count
   tables (`Vireo`, `BinomMixtureVB`, `vireo_wrap`, `predict_doublet`,
   `predit_ambient`, `variant_ELBO_gain`, `get_binom_coeff`) take a
@@ -21,6 +28,14 @@
   used to share nearly all of them.
 
 ### Fixes
+
+- Corrected donor matching after pruning, ambient likelihood ratios,
+  variant-specific rates and bulk likelihoods at probability boundaries.
+- Replaced unchecked VCF decoding and mapped input with safe reads.
+  Validate Matrix Market coordinates and dimensions before fitting.
+- Check output paths, stage individual output files, and propagate write errors.
+  Compressed VCF outputs use gzip, including files named with a `.bgz` suffix.
+- Limit parallel fitting to the requested worker count and preserve result order.
 
 - The source of the programs `vireoSNP`, `GTbarcode` and `synth_pool` was
   missing from the repository. It is in `src/bin`.

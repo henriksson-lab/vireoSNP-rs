@@ -1,8 +1,8 @@
 //! Donor deconvolution for multiplexed scRNA-seq data (Vireo).
 //!
 //! This module provides the main entry point for fitting the Vireo SNP model:
-//! a fluent builder ([`VireoSnpBuilder`]) for the public Rust API, a result
-//! type ([`VireoSnpResult`]), and an optional command-line interface gated
+//! a fluent builder ([`FitBuilder`]) for the public Rust API, a result
+//! type ([`FitResult`]), and an optional command-line interface gated
 //! behind the `cli` feature. The implementation is a translation of the
 //! original Python `vireoSNP` package by Yuanhua Huang.
 
@@ -14,7 +14,40 @@ use crate::vireo_snp::utils::vireo_wrap::{self, VireoWrapResult};
 use ndarray::Axis;
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Check regular-file destinations before replacing any existing files.
+pub(crate) fn check_output_paths(inputs: &[PathBuf], outputs: &[PathBuf]) -> std::io::Result<()> {
+    for (i, dst) in outputs.iter().enumerate() {
+        if outputs[..i].contains(dst) {
+            return Err(std::io::Error::other(format!(
+                "duplicate output {}",
+                dst.display()
+            )));
+        }
+        match dst.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::other(format!(
+                    "not a regular output file: {}",
+                    dst.display()
+                )))
+            }
+            Ok(_) => {}
+        }
+        for other in inputs.iter().chain(&outputs[..i]) {
+            if other.try_exists()? && same_file::is_same_file(dst, other)? {
+                return Err(std::io::Error::other(format!(
+                    "conflicting paths: {} and {}",
+                    dst.display(),
+                    other.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Identity pass-through used as a placeholder hook for progress reporting,
 /// mirroring the Python `show_progress` helper.
@@ -139,10 +172,25 @@ pub fn fit(cell_data: impl Into<String>) -> FitBuilder {
     VireoSnpBuilder::new().cell_data(cell_data)
 }
 
+/// Preserve input names and skip generated identifiers already in use.
+fn complete_donor_names(names: &mut Vec<String>, n: usize) -> Result<()> {
+    let used = names.iter().collect::<std::collections::HashSet<_>>();
+    if used.len() != names.len() || names.len() > n {
+        return Err(VireoError::ModelFitFailed);
+    }
+    let generated = (names.len()..)
+        .map(|i| format!("donor{i}"))
+        .filter(|name| !used.contains(name))
+        .take(n - names.len())
+        .collect::<Vec<_>>();
+    names.extend(generated);
+    Ok(())
+}
+
 /// Restrict the cells in `cell_dat` to the half-open range `[start, end)`,
 /// subsetting both the sample list and every count layer in place.
 fn subset_cell_range(cell_dat: &mut io_utils::CellData, start: usize, end: usize) -> Result<()> {
-    if start > end {
+    if start >= end {
         return Err(VireoError::InvalidCellRange(format!("{start}-{end}")));
     }
     if !cell_dat.samples.is_empty() {
@@ -323,7 +371,7 @@ impl VireoSnpBuilder {
     }
 
     /// Number of extra donors to seed during pre-clustering when learning
-    /// genotypes. Set to 0 to use the default `round(sqrt(n_donor))`.
+    /// genotypes. The default of 0 disables extra donors.
     pub fn extra_donor(mut self, value: i64) -> Self {
         self.n_extra_donor = value;
         self
@@ -386,6 +434,39 @@ impl VireoSnpBuilder {
         self
     }
 
+    fn validate_options(&self) -> Result<()> {
+        let invalid = |option: &str, value: String| VireoError::CliInvalidValue {
+            option: option.into(),
+            value,
+        };
+        let fits = |n: i64| {
+            usize::try_from(n).is_ok_and(|n| std::alloc::Layout::array::<String>(n).is_ok())
+        };
+        if let Some(n) = self.n_donor {
+            if n <= 0 || !fits(n) {
+                return Err(invalid("--nDonor", n.to_string()));
+            }
+        }
+        if self.n_init <= 0 || !fits(self.n_init) {
+            return Err(invalid("--nInit", self.n_init.to_string()));
+        }
+        if self.n_extra_donor < 0 || !fits(self.n_extra_donor) {
+            return Err(invalid("--extraDonor", self.n_extra_donor.to_string()));
+        }
+        if self.nproc == 0 {
+            return Err(invalid("--nproc", "0".into()));
+        }
+        if !matches!(self.extra_donor_mode.as_str(), "distance" | "size") {
+            return Err(invalid("--extraDonorMode", self.extra_donor_mode.clone()));
+        }
+        if let Some((start, end)) = self.cell_range {
+            if start >= end {
+                return Err(VireoError::InvalidCellRange(format!("{start}-{end}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Run the fit, returning `Some(result)` on success or `None` on failure.
     /// Use [`run`](Self::run) when an explicit error is needed.
     pub fn fit(self) -> Option<VireoSnpResult> {
@@ -399,36 +480,51 @@ impl VireoSnpBuilder {
     /// runs the Vireo model, and (when an output directory is configured)
     /// writes donor assignments, a GT plot, and the inferred donor VCF.
     pub fn run(mut self) -> Result<FitResult> {
+        self.validate_options()?;
         let input_path = self
-            .cell_data
-            .clone()
-            .or_else(|| {
-                self.vartrix_data
-                    .as_ref()
-                    .and_then(|v| v.split(',').next().map(|x| x.to_string()))
-            })
+            .vartrix_data
+            .as_deref()
+            .and_then(|v| v.split(',').next())
+            .or(self.cell_data.as_deref())
+            .filter(|p| !p.is_empty())
             .ok_or(VireoError::MissingCellData)?;
-        let out_dir = self.out_dir.clone().or_else(|| {
-            if self.write_outputs {
-                let input = fs::canonicalize(&input_path)
-                    .unwrap_or_else(|_| Path::new(&input_path).to_path_buf());
-                Some(
-                    input
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join("vireo")
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            } else {
-                None
+        let out_dir = if self.write_outputs {
+            let path = self.out_dir.clone().unwrap_or_else(|| {
+                Path::new(input_path)
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("vireo")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            if path.is_empty() {
+                return Err(VireoError::CreateOutputDirFailed(path));
             }
-        });
-        if let Some(out_dir) = &out_dir {
-            if fs::create_dir_all(out_dir).is_err() {
-                return Err(VireoError::CreateOutputDirFailed(out_dir.clone()));
-            }
-        }
+            Some(path)
+        } else {
+            None
+        };
+        let mut inputs: Vec<PathBuf> = if let Some(files) = &self.vartrix_data {
+            files
+                .split(',')
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        } else if Path::new(input_path).is_dir() {
+            [
+                "cellSNP.base.vcf.gz",
+                "cellSNP.base.vcf",
+                "cellSNP.samples.tsv",
+                "cellSNP.tag.AD.mtx",
+                "cellSNP.tag.DP.mtx",
+            ]
+            .iter()
+            .map(|name| Path::new(input_path).join(name))
+            .collect()
+        } else {
+            vec![PathBuf::from(input_path)]
+        };
+        inputs.extend(self.donor_file.as_ref().map(PathBuf::from));
         let mut cell_dat = if let Some(vartrix_data) = &self.vartrix_data {
             let mut files: Vec<&str> = vartrix_data.split(',').collect();
             if files.len() == 3 {
@@ -489,7 +585,6 @@ impl VireoSnpBuilder {
         }
         let mut donor_gpb = None;
         let mut donor_names_in = None;
-        let mut donor_names;
         let mut learn_gt = true;
         if let Some(donor_file) = self.donor_file {
             if cell_dat.variants.is_empty() {
@@ -520,38 +615,18 @@ impl VireoSnpBuilder {
             let donor_gpb_arr = vcf_utils::parse_donor_GPb(&geno, &self.geno_tag, 0.0)
                 .ok_or_else(|| VireoError::ParseDonorGenotypeFailed(self.geno_tag.clone()))?;
             let donor_count = donor_gpb_arr.shape()[1] as i64;
-            donor_gpb = Some(donor_gpb_arr);
-            donor_names_in = Some(donor_vcf.samples.clone());
-            match self.n_donor {
-                None => {
-                    self.n_donor = Some(donor_count);
-                    donor_names = donor_vcf.samples.clone();
-                    learn_gt = false;
-                }
-                Some(n) if n == donor_count => {
-                    donor_names = donor_vcf.samples.clone();
-                    learn_gt = false;
-                }
-                Some(n) if n < donor_count => {
-                    donor_names = (0..n).map(|x| format!("donor{x}")).collect();
-                    learn_gt = false;
-                }
-                Some(n) => {
-                    let mut names = donor_vcf.samples.clone();
-                    names.extend((donor_count..n).map(|x| format!("donor{x}")));
-                    donor_names = names;
-                    learn_gt = true;
-                }
+            if donor_count == 0
+                || donor_gpb_arr.shape()[1] != donor_vcf.samples.len()
+                || donor_gpb_arr.shape()[0] != cell_dat.variants.len()
+            {
+                return Err(VireoError::ReadDonorVcfFailed(donor_file));
             }
-        } else if let Some(n) = self.n_donor {
-            donor_names = (0..n).map(|x| format!("donor{x}")).collect();
-        } else {
-            return Err(VireoError::MissingDonorConfig);
+            donor_gpb = Some(donor_gpb_arr);
+            donor_names_in = Some(donor_vcf.samples);
+            learn_gt = *self.n_donor.get_or_insert(donor_count) > donor_count;
         }
-        if self.force_learn_gt {
-            learn_gt = true;
-        }
-        let n_donor = self.n_donor.unwrap_or(donor_names.len() as i64);
+        learn_gt |= self.force_learn_gt;
+        let n_donor = self.n_donor.ok_or(VireoError::MissingDonorConfig)? as usize;
         let n_extra_donor = if learn_gt { self.n_extra_donor } else { 0 };
         let n_init = if learn_gt { self.n_init } else { 1 };
         let mut take_layer = |name| {
@@ -565,7 +640,7 @@ impl VireoSnpBuilder {
             &ad_arr,
             &dp_arr,
             donor_gpb.as_ref(),
-            Some(n_donor as usize),
+            Some(n_donor),
             learn_gt,
             n_init as usize,
             self.rand_seed,
@@ -581,9 +656,10 @@ impl VireoSnpBuilder {
             3,
         )
         .ok_or(VireoError::ModelFitFailed)?;
-        if let (Some(gpb), Some(names)) = (&donor_gpb, &donor_names_in) {
-            if (n_donor as usize) < gpb.shape()[1] {
-                // Name the donors that were found after the ones they match.
+        // Name the fitted donors only after the wrapper has checked the requested dimensions.
+        let mut donor_names = donor_names_in.clone().unwrap_or_default();
+        if let Some(gpb) = &donor_gpb {
+            if n_donor < gpb.shape()[1] {
                 let (_, idx, _) = vireo_base::optimal_match(
                     &vireo_wrap::flatten_gt_by_donor(&res.gt_prob),
                     &vireo_wrap::flatten_gt_by_donor(gpb),
@@ -591,29 +667,66 @@ impl VireoSnpBuilder {
                     false,
                 )
                 .ok_or(VireoError::ModelFitFailed)?;
-                donor_names = idx.iter().map(|&i| names[i].clone()).collect();
+                donor_names = idx
+                    .iter()
+                    .map(|&i| donor_names.get(i).cloned())
+                    .collect::<Option<_>>()
+                    .ok_or(VireoError::ModelFitFailed)?;
             }
         }
+        complete_donor_names(&mut donor_names, n_donor)?;
         let cell_names = if cell_dat.samples.is_empty() {
             (0..dp_arr.ncols()).map(|i| format!("cell{i}")).collect()
         } else {
             cell_dat.samples.clone()
         };
         if let Some(out_dir) = &out_dir {
+            let dir = Path::new(out_dir);
+            let mut outputs = [
+                "_log.txt",
+                "summary.tsv",
+                "donor_ids.tsv",
+                "prob_singlet.tsv.gz",
+                "prob_doublet.tsv.gz",
+            ]
+            .iter()
+            .map(|file| dir.join(file))
+            .collect::<Vec<_>>();
+            if res.ambient_psi.is_some() {
+                outputs.push(dir.join("prop_ambient.tsv"));
+            }
+            if learn_gt && !cell_dat.variants.is_empty() {
+                outputs.push(dir.join("GT_donors.vireo.vcf.gz"));
+            }
+            let covered: Vec<_> =
+                if cfg!(feature = "plotting") && !self.no_plot && self.vartrix_data.is_none() {
+                    dp_arr
+                        .row_sums()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &depth)| depth > 3.0 * n_donor as f64)
+                        .map(|(i, _)| i)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            if !covered.is_empty() {
+                let ext = base_plot::default_plot_format();
+                outputs.push(dir.join(format!("fig_GT_distance_estimated.{ext}")));
+                if learn_gt && donor_gpb.is_some() {
+                    outputs.push(dir.join(format!("fig_GT_distance_input.{ext}")));
+                }
+            }
+            fs::create_dir_all(dir)
+                .map_err(|_| VireoError::CreateOutputDirFailed(out_dir.clone()))?;
+            check_output_paths(&inputs, &outputs)
+                .map_err(|e| VireoError::OutputFailed(format!("{out_dir}: {e}")))?;
             if io_utils::write_donor_id(out_dir, &donor_names, &cell_names, &n_vars_vec, &res)
                 .is_none()
             {
                 return Err(VireoError::DonorOutputFailed(out_dir.clone()));
             }
-            if cfg!(feature = "plotting") && !self.no_plot && self.vartrix_data.is_none() {
-                // Plot only the variants with enough reads.
-                let covered: Vec<usize> = dp_arr
-                    .row_sums()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, &depth)| depth > 3.0 * n_donor as f64)
-                    .map(|(i, _)| i)
-                    .collect();
+            if !covered.is_empty() {
                 let donor_gpb_for_plot = donor_gpb
                     .as_ref()
                     .filter(|_| learn_gt)
@@ -674,7 +787,7 @@ impl VireoSnpResult {
     /// creating the directory if it does not already exist.
     pub fn write_outputs(&self, out_dir: impl AsRef<str>) -> Result<()> {
         let out_dir = out_dir.as_ref();
-        if fs::create_dir_all(out_dir).is_err() {
+        if out_dir.is_empty() || fs::create_dir_all(out_dir).is_err() {
             return Err(VireoError::OutputFailed(out_dir.to_string()));
         }
         if io_utils::write_donor_id(
@@ -700,7 +813,7 @@ fn cli_value(args: &[String], index: &mut usize, option: &str) -> Result<String>
     let value = args
         .get(*index)
         .ok_or_else(|| VireoError::CliMissingValue(option.to_string()))?;
-    if value.starts_with('-') {
+    if value.is_empty() || value.starts_with('-') {
         return Err(VireoError::CliMissingValue(option.to_string()));
     }
     Ok(value.clone())
@@ -726,7 +839,7 @@ where
 /// original Python `vireo` CLI (e.g. `--cellData`, `--nDonor`, `--outDir`).
 #[cfg(feature = "cli")]
 pub fn builder_from_cli_args(args: &[String]) -> Result<VireoSnpBuilder> {
-    let args = &crate::cli_args::split_equals(args)[..];
+    let args = &crate::cli_args::split_equals(args).map_err(VireoError::CliUnknownOption)?[..];
     let mut builder = VireoSnpBuilder::new().write_outputs(true);
     let mut i = 0;
     while i < args.len() {
@@ -789,6 +902,12 @@ pub fn builder_from_cli_args(args: &[String]) -> Result<VireoSnpBuilder> {
             "--callAmbientRNAs" => builder = builder.check_ambient(true),
             "--nproc" | "-p" => {
                 let v = parse_cli_value::<usize>(args, &mut i, &option)?;
+                if v == 0 {
+                    return Err(VireoError::CliInvalidValue {
+                        option,
+                        value: "0".into(),
+                    });
+                }
                 builder = builder.nproc(v);
             }
             "--randSeed" => {
@@ -804,6 +923,7 @@ pub fn builder_from_cli_args(args: &[String]) -> Result<VireoSnpBuilder> {
         }
         i += 1;
     }
+    builder.validate_options()?;
     Ok(builder)
 }
 
@@ -849,4 +969,73 @@ pub fn main() {
     crate::cli_args::run_program("vireoSNP", USAGE, |args| {
         run_cli(args).map(|_| ()).map_err(|err| err.to_string())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_invalid_model_settings_before_io() {
+        for builder in [
+            fit("missing").n_donor(-2),
+            fit("missing").n_donor(i64::MAX),
+            fit("missing").extra_donor(-1),
+            fit("missing").n_init(0),
+            fit("missing").extra_donor_mode("bad"),
+        ] {
+            assert!(matches!(
+                builder.run(),
+                Err(VireoError::CliInvalidValue { .. })
+            ));
+        }
+        assert!(matches!(
+            fit("missing").cell_range(1, 1).run(),
+            Err(VireoError::InvalidCellRange(_))
+        ));
+    }
+    #[test]
+    #[cfg(feature = "cli")]
+    fn invalid_numbers_rejected_by_cli() {
+        for arg in [
+            "--nproc=0",
+            "--nDonor=0",
+            "--nInit=0",
+            "--extraDonor=-1",
+            "--cellRange=7-7",
+        ] {
+            assert!(builder_from_cli_args(&[arg.to_string()]).is_err());
+        }
+        assert_eq!(fit("test").nproc(0).nproc, 1);
+    }
+    #[test]
+    fn generated_labels_do_not_duplicate_input_names() {
+        let mut names = vec!["donor1".to_string()];
+        complete_donor_names(&mut names, 3).unwrap();
+        assert_eq!(names, ["donor1", "donor2", "donor3"]);
+        assert!(complete_donor_names(&mut vec!["x".into(), "x".into()], 2).is_err());
+    }
+    #[test]
+    fn output_preflight_rejects_duplicate_and_input_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        fs::write(&file, b"original").unwrap();
+        let paths = [file.clone()];
+        assert!(check_output_paths(&paths, &paths).is_err());
+        assert!(check_output_paths(&[], &[file.clone(), file]).is_err());
+        assert!(check_output_paths(&[], &[dir.path().to_owned()]).is_err());
+    }
+    #[test]
+    fn disabled_output_skips_directory_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"original").unwrap();
+        let builder = fit("missing")
+            .n_donor(1)
+            .out_dir(file.to_str().unwrap())
+            .write_outputs(false);
+        assert!(matches!(
+            builder.run(),
+            Err(VireoError::ReadCellVcfFailed(_))
+        ));
+    }
 }

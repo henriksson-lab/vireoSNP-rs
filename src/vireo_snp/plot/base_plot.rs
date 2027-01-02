@@ -152,7 +152,7 @@ fn draw_heat_matrix<B: DrawingBackend>(
     root.present()
 }
 
-/// Saves a heatmap of `x` to `path`, choosing the backend (PNG, SVG, or PDF)
+/// Saves a heatmap of `x` to `path`, choosing the backend (SVG or PDF)
 /// from the file extension. Returns `None` if the matrix is empty, the parent
 /// directory cannot be created, or the extension is unsupported.
 #[cfg(feature = "plotting")]
@@ -167,7 +167,12 @@ fn save_heat_matrix(
     display_value: bool,
     size: (u32, u32),
 ) -> Option<()> {
-    if x.is_empty() {
+    if x.is_empty()
+        || yticks.is_some_and(|v| v.len() != x.nrows())
+        || xticks.is_some_and(|v| v.len() != x.ncols())
+        || x.nrows() > (i32::MAX / 2) as usize
+        || x.ncols() > (i32::MAX / 2) as usize
+    {
         return None;
     }
     if let Some(parent) = Path::new(path).parent() {
@@ -180,6 +185,16 @@ fn save_heat_matrix(
         .and_then(|x| x.to_str())
         .unwrap_or("svg")
         .to_ascii_lowercase();
+    let output = Path::new(path);
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if output.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        return None;
+    }
+    let tmp = tempfile::NamedTempFile::new_in(parent).ok()?;
+    let path = tmp.path().to_str()?;
     match extension.as_str() {
         "svg" => {
             let root = SVGBackend::new(path, size).into_drawing_area();
@@ -197,7 +212,10 @@ fn save_heat_matrix(
             size,
         ),
         _ => None,
-    }
+    }?;
+    tmp.as_file().sync_all().ok()?;
+    tmp.persist(output).ok()?;
+    Some(())
 }
 
 /// PDF backend variant of [`save_heat_matrix`] that renders through Cairo.
@@ -218,7 +236,7 @@ fn save_heat_matrix_pdf(
     let root = CairoBackend::new(&context, size).ok()?.into_drawing_area();
     draw_heat_matrix(root, x, yticks, xticks, title, cmap, alpha, display_value).ok()?;
     surface.finish();
-    Some(())
+    surface.status().ok()
 }
 
 /// Stub used when the `plotting-pdf` feature is disabled; always returns
@@ -249,8 +267,7 @@ fn save_heat_matrix_pdf(
     None
 }
 
-/// No-op fallback used when the `plotting` feature is disabled; performs all
-/// argument validation implicitly by ignoring inputs and returning success.
+/// No backend is available to produce the requested file.
 #[cfg(not(feature = "plotting"))]
 fn save_heat_matrix(
     path: &str,
@@ -274,7 +291,7 @@ fn save_heat_matrix(
         display_value,
         size,
     );
-    Some(())
+    None
 }
 
 /// Returns the portable default output format for plots.
@@ -382,8 +399,23 @@ pub fn plot_GT(
     donor_gpb: Option<&Array3<f64>>,
     donor_names_in: Option<&[String]>,
 ) -> Option<()> {
-    if cell_gpb.shape()[1] != donor_names.len() {
+    if out_dir.is_empty()
+        || cell_gpb.is_empty()
+        || cell_gpb.shape()[1] != donor_names.len()
+        || !cell_gpb.iter().all(|v| v.is_finite())
+    {
         return None;
+    }
+    if let Some(donor_gpb) = donor_gpb {
+        let donor_names_in = donor_names_in?;
+        if donor_gpb.is_empty()
+            || !donor_gpb.iter().all(|v| v.is_finite())
+            || donor_gpb.shape()[1] != donor_names_in.len()
+            || donor_gpb.shape()[0] != cell_gpb.shape()[0]
+            || donor_gpb.shape()[2] != cell_gpb.shape()[2]
+        {
+            return None;
+        }
     }
     let n_donor = cell_gpb.shape()[1];
     let mut diff_mat = Array2::<f64>::zeros((n_donor, n_donor));
@@ -417,12 +449,6 @@ pub fn plot_GT(
 
     if let Some(donor_gpb) = donor_gpb {
         let donor_names_in = donor_names_in?;
-        if donor_gpb.shape()[1] != donor_names_in.len()
-            || donor_gpb.shape()[0] != cell_gpb.shape()[0]
-            || donor_gpb.shape()[2] != cell_gpb.shape()[2]
-        {
-            return None;
-        }
         let mut diff_mat = Array2::<f64>::zeros((n_donor, donor_gpb.shape()[1]));
         for i in 0..n_donor {
             for j in 0..donor_gpb.shape()[1] {
@@ -462,24 +488,41 @@ pub fn minicode_plot(
     barcode_set: &[String],
     var_ids: Option<&[String]>,
     sample_ids: Option<&[String]>,
-    cmap: &str,
-    interpolation: &str,
+    _cmap: &str,
+    _interpolation: &str,
 ) -> Option<Array2<f64>> {
     if barcode_set.is_empty() {
         return None;
     }
-    let n_row = barcode_set[0].len().saturating_sub(1);
+    let n_row = barcode_set.first()?.strip_prefix('#')?.len();
+    if var_ids.is_some_and(|v| v.len() != n_row)
+        || sample_ids.is_some_and(|v| v.len() != barcode_set.len())
+        || barcode_set
+            .iter()
+            .any(|b| b.len() != n_row + 1 || !b.starts_with('#') || !b.is_ascii())
+    {
+        return None;
+    }
     let mut mat = Array2::<f64>::zeros((n_row, barcode_set.len()));
-    for i in 0..n_row {
-        for j in 0..barcode_set.len() {
-            mat[[i, j]] = barcode_set[j]
-                .chars()
-                .nth(i + 1)
-                .and_then(|c| c.to_digit(10))
-                .unwrap_or(0) as f64;
+    for (j, code) in barcode_set.iter().enumerate() {
+        for (i, c) in code.chars().skip(1).enumerate() {
+            mat[[i, j]] = f64::from(c.to_digit(10)?);
         }
     }
     Some(mat)
+}
+
+fn plot_size(fig_size: (f64, f64), format: &str) -> Option<(u32, u32)> {
+    if !format.eq_ignore_ascii_case("svg")
+        && !(cfg!(feature = "plotting-pdf") && format.eq_ignore_ascii_case("pdf"))
+    {
+        return None;
+    }
+    let pixels = |n: f64| {
+        let px = (n.max(1.) * 120.).round();
+        (n.is_finite() && n > 0. && px <= f64::from(i32::MAX / 2)).then_some(px as u32)
+    };
+    Some((pixels(fig_size.0)?, pixels(fig_size.1)?))
 }
 
 /// Render and save a mini-code plot for the given barcode set.
@@ -518,8 +561,7 @@ pub fn save_minicode_plot(
             .map(|(i, barcode)| format!("{barcode}\nS{i}"))
             .collect::<Vec<_>>(),
     };
-    let width = (fig_size.0.max(1.0) * 120.0).round() as u32;
-    let height = (fig_size.1.max(1.0) * 120.0).round() as u32;
+    let (width, height) = plot_size(fig_size, fig_format)?;
     save_heat_matrix(
         &path.to_string_lossy(),
         &mat,
@@ -645,8 +687,7 @@ pub fn save_anno_heat(
             })
             .collect::<Vec<_>>()
     });
-    let width = (fig_size.0.max(1.0) * 120.0).round() as u32;
-    let height = (fig_size.1.max(1.0) * 120.0).round() as u32;
+    let (width, height) = plot_size(fig_size, fig_format)?;
     save_heat_matrix(
         &path.to_string_lossy(),
         &mat,
@@ -684,4 +725,35 @@ pub fn anno_heat(
     let _ = (xticklabels, yticklabels, row_cluster, col_cluster);
     anno_heat_ordered(x, row_anno, col_anno, row_order_ids, col_order_ids)?;
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_invalid_barcodes_and_layouts() {
+        for code in ["#0", "#ε", "#0x", "123"] {
+            assert!(
+                minicode_plot(&["#01".into(), code.into()], None, None, "Set3", "none").is_none()
+            );
+        }
+        assert!(plot_size((f64::NAN, 1.), "svg").is_none());
+        assert!(plot_size((1., 1.), "a/plot.svg").is_none());
+        assert!(plot_size((1., 1e60), "svg").is_none());
+    }
+    #[test]
+    fn svg_reports_whether_a_file_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("barcodes.tsv");
+        let done = save_minicode_plot(
+            base.to_str().unwrap(),
+            &["#02".into()],
+            None,
+            None,
+            (2., 2.),
+            "svg",
+        );
+        assert_eq!(done.is_some(), cfg!(feature = "plotting"));
+        assert_eq!(base.with_extension("svg").is_file(), done.is_some());
+    }
 }

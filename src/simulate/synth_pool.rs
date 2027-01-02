@@ -10,8 +10,8 @@ use rand::SeedableRng;
 use std::collections::BTreeSet;
 #[cfg(feature = "cli")]
 use std::fs;
-use std::fs::File;
 use std::io::Write;
+use std::path::Path;
 
 /// Identity callback used as a placeholder progress reporter.
 ///
@@ -32,6 +32,9 @@ pub fn sample_barcodes(
     minor_sample: f64,
     seed: Option<u64>,
 ) -> Option<Vec<Vec<String>>> {
+    if !(0.0..=1.0).contains(&minor_sample) {
+        return None;
+    }
     let seed = seed.unwrap_or(0);
     let mut rng = StdRng::seed_from_u64(seed);
     for sample in &mut barcodes {
@@ -42,7 +45,7 @@ pub fn sample_barcodes(
         sample.truncate(n_cell_each);
     }
     if let Some(first) = barcodes.first_mut() {
-        first.truncate((minor_sample * n_cell_each as f64).round() as usize);
+        first.truncate((minor_sample * n_cell_each as f64).round_ties_even() as usize);
     }
     Some(barcodes)
 }
@@ -63,6 +66,14 @@ pub fn pool_barcodes(
     seed: Option<u64>,
 ) -> Option<Vec<Vec<String>>> {
     let seed = seed.unwrap_or(0);
+    if out_dir.is_empty()
+        || barcodes
+            .iter()
+            .flatten()
+            .any(|b| b.is_empty() || b.contains(['\t', '\n', '\r']))
+    {
+        return None;
+    }
     let mut barcodes_out = if sample_suffix {
         barcodes
             .iter()
@@ -71,11 +82,9 @@ pub fn pool_barcodes(
                 sample
                     .iter()
                     .map(|x| {
-                        if x.is_empty() {
-                            (ss + 1).to_string()
-                        } else {
-                            format!("{}{}", &x[..x.len() - 1], ss + 1)
-                        }
+                        let mut prefix = x.clone();
+                        prefix.pop();
+                        format!("{prefix}{}", ss + 1)
                     })
                     .collect::<Vec<_>>()
             })
@@ -92,14 +101,25 @@ pub fn pool_barcodes(
     let n_doublets = if doublet_rate == 0.0 {
         0
     } else {
-        (n_cells as f64 / (1.0 + 1.0 / doublet_rate)).round() as usize
+        (n_cells as f64 / (1.0 + 1.0 / doublet_rate)).round_ties_even() as usize
     };
+    // A pairing uses two distinct entries, even if the requested fraction rounds up.
+    let n_doublets = n_doublets.min(n_cells / 2);
+    let mut end = 0;
+    let sample_ends: Vec<_> = barcodes
+        .iter()
+        .map(|sample| {
+            end += sample.len();
+            end
+        })
+        .collect();
+    let sample_of = |index: usize| sample_ends.partition_point(|&last| last <= index);
     let mut perm_idx: Vec<usize> = (0..n_cells).collect();
     perm_idx.shuffle(&mut StdRng::seed_from_u64(seed));
     for ii in 0..n_doublets {
         let a = perm_idx[ii];
         let b = perm_idx[ii + n_doublets];
-        let same_sample = flat[a].split('-').nth(1) == flat[b].split('-').nth(1);
+        let same_sample = sample_of(a) == sample_of(b);
         let barcode = format!("{}{}", flat[a], if same_sample { "S" } else { "D" });
         flat[a] = barcode.clone();
         flat[b] = barcode;
@@ -111,30 +131,28 @@ pub fn pool_barcodes(
         start += n;
     }
     let unique: BTreeSet<String> = flat.into_iter().collect();
-    let mut f = match File::create(format!("{out_dir}/barcodes_pool.tsv")) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
+    let paths = output_paths(out_dir);
+    crate::vireo_snp::vireo::check_output_paths(&[], &paths).ok()?;
+    let mut pooled = tempfile::NamedTempFile::new_in(out_dir).ok()?;
     for barcode in unique {
-        if writeln!(f, "{barcode}").is_err() {
-            return None;
-        }
+        writeln!(pooled, "{barcode}").ok()?;
     }
-    let mut f = match File::create(format!("{out_dir}/cell_info.tsv")) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
-    if writeln!(f, "CB_pool\tCB_origin\tSample_id").is_err() {
-        return None;
-    }
+    let mut info = tempfile::NamedTempFile::new_in(out_dir).ok()?;
+    writeln!(info, "CB_pool\tCB_origin\tSample_id").ok()?;
     for (ss, sample) in barcodes_out.iter().enumerate() {
         for (ii, cb_pool) in sample.iter().enumerate() {
-            if writeln!(f, "{}\t{}\t{}", cb_pool, barcodes[ss][ii], ss + 1).is_err() {
-                return None;
-            }
+            writeln!(info, "{}\t{}\t{}", cb_pool, barcodes[ss][ii], ss + 1).ok()?;
         }
     }
+    pooled.flush().ok()?;
+    info.flush().ok()?;
+    pooled.persist(&paths[0]).ok()?;
+    info.persist(&paths[1]).ok()?;
     Some(barcodes_out)
+}
+
+fn output_paths(dir: &str) -> [std::path::PathBuf; 2] {
+    ["barcodes_pool.tsv", "cell_info.tsv"].map(|name| Path::new(dir).join(name))
 }
 
 /// Fetch reads overlapping the given chromosomal positions from each input BAM,
@@ -180,6 +198,7 @@ pub fn merge_bams(
 /// user on any argument, input or output error.
 #[cfg(feature = "cli")]
 pub fn run_cli(args: &[String]) -> Result<(), String> {
+    let args = &cli_args::split_equals(args)?[..];
     let mut sam_files = None;
     let mut barcodes_files = None;
     let mut region_file = None;
@@ -202,13 +221,26 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             "--minorSAMPLE" => minor_sample = cli_args::parsed(args, &mut i)?,
             "--randomSEED" => random_seed = Some(cli_args::parsed::<u64>(args, &mut i)?),
             // These only affect how the BAM file is made.
-            "--nproc" | "-p" | "--test" => {
-                cli_args::value(args, &mut i)?;
+            "--nproc" | "-p" => {
+                if cli_args::parsed::<usize>(args, &mut i)? == 0 {
+                    return Err("--nproc must be positive".into());
+                }
+            }
+            "--test" => {
+                cli_args::parsed::<i64>(args, &mut i)?;
             }
             "--shuffle" => {}
             other => return Err(format!("unknown option {other}")),
         }
         i += 1;
+    }
+    if !(0.0..=1.0).contains(&minor_sample)
+        || doublet_rate.is_some_and(|rate| !(0.0..=1.0).contains(&rate))
+    {
+        return Err("rates and ratios must be between 0 and 1".into());
+    }
+    if n_cell == Some(0) {
+        return Err("--nCELL must be positive".into());
     }
     if noregion_file && region_file.is_some() {
         return Err("--regionFile (-r) and --noregionFile are mutually exclusive".to_string());
@@ -219,7 +251,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     if sam_files.split(',').count() != barcodes_files.split(',').count() {
         return Err("the numbers of barcode files and sam files differ".to_string());
     }
-    fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {out_dir}: {e}"))?;
+    let inputs: Vec<_> = sam_files
+        .split(',')
+        .chain(barcodes_files.split(','))
+        .chain(region_file.as_deref())
+        .map(std::path::PathBuf::from)
+        .collect();
+    if inputs.iter().any(|path| path.as_os_str().is_empty()) {
+        return Err("empty file name".into());
+    }
     let mut barcodes_in = Vec::new();
     for path in barcodes_files.split(',') {
         let text = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
@@ -233,12 +273,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         barcodes_in = sample_barcodes(barcodes_in, n_cell, minor_sample, random_seed)
             .ok_or_else(|| format!("a sample has fewer than {n_cell} barcodes"))?;
     }
+    fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {out_dir}: {e}"))?;
+    crate::vireo_snp::vireo::check_output_paths(&inputs, &output_paths(&out_dir))
+        .map_err(|e| e.to_string())?;
     pool_barcodes(&barcodes_in, &out_dir, doublet_rate, true, random_seed).ok_or_else(|| {
         format!("failed to pool the barcodes into {out_dir} (the doublet rate must be 0 to 1)")
     })?;
-    eprintln!(
-        "Warning: this version does not write pooled.sorted.bam, \
-         only barcodes_pool.tsv and cell_info.tsv."
+    cli_args::warning(
+        "this version does not write pooled.sorted.bam, \
+         only barcodes_pool.tsv and cell_info.tsv.",
     );
     Ok(())
 }
@@ -267,4 +310,27 @@ Accepted, but only relevant for the BAM file:
 #[cfg(feature = "cli")]
 pub fn main() {
     cli_args::run_program("synth_pool", USAGE, run_cli);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pairs_respect_input_groups_and_character_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let samples = vec![vec!["aé".into()], vec!["bα".into()]];
+        let result = pool_barcodes(&samples, path, Some(1.0), true, Some(42)).unwrap();
+        assert_eq!(result[0], result[1]);
+        assert!(result[0][0].ends_with('D'));
+        let samples = vec![vec!["a".into(), "b".into(), "c".into()]];
+        let result = pool_barcodes(&samples, path, Some(1.0), false, None).unwrap();
+        assert_eq!(result[0].iter().filter(|v| v.ends_with('S')).count(), 2);
+    }
+    #[test]
+    fn sampling_checks_ratios_and_rounds_ties_even() {
+        let samples = vec![vec!["X".to_owned(); 5]];
+        assert!(sample_barcodes(samples.clone(), 5, f64::NAN, None).is_none());
+        assert_eq!(sample_barcodes(samples, 5, 0.5, None).unwrap()[0].len(), 2);
+    }
 }

@@ -8,7 +8,7 @@ use flate2::Compression;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Cell-level data parsed from cellSNP/VarTrix output: variants, VCF metadata,
 /// sample barcodes, and named count matrices (typically `AD` and `DP`).
@@ -31,6 +31,18 @@ pub fn match_donor_VCF(
     mut cell_dat: CellData,
     mut donor_vcf: vcf_utils::VcfData,
 ) -> Option<(CellData, vcf_utils::VcfData)> {
+    if cell_dat
+        .layers
+        .values()
+        .any(|m| m.dim() != (cell_dat.variants.len(), cell_dat.samples.len()))
+        || cell_dat
+            .fixed_info
+            .values()
+            .any(|v| v.len() != cell_dat.variants.len())
+        || !donor_vcf.valid_shape()
+    {
+        return None;
+    }
     let pairs: Vec<(usize, usize)> = vcf_utils::match_SNPs(&cell_dat.variants, &donor_vcf.variants)
         .into_iter()
         .enumerate()
@@ -41,12 +53,11 @@ pub fn match_donor_VCF(
     let subset_string_vec = |values: &[String], idx: &[usize]| -> Vec<String> {
         idx.iter().map(|&i| values[i].clone()).collect()
     };
-    let cell_variants = cell_dat.variants.clone();
-    let donor_variants = donor_vcf.variants.clone();
-    cell_dat.variants = subset_string_vec(&cell_variants, &idx1);
-    donor_vcf.variants = subset_string_vec(&donor_variants, &idx2);
+    cell_dat.variants = subset_string_vec(&cell_dat.variants, &idx1);
+    let donor_variants_len = donor_vcf.variants.len();
+    donor_vcf.variants = subset_string_vec(&donor_vcf.variants, &idx2);
     for mat in cell_dat.layers.values_mut() {
-        *mat = mat.select_rows(&idx1);
+        *mat = mat.select_rows(&idx1)?;
     }
     for value in cell_dat.fixed_info.values_mut() {
         *value = subset_string_vec(value, &idx1);
@@ -58,11 +69,40 @@ pub fn match_donor_VCF(
         for rows in geno.string_matrices.values_mut() {
             *rows = idx2.iter().map(|&i| rows[i].clone()).collect();
         }
-        for values in geno.string_vecs.values_mut() {
-            *values = idx2.iter().map(|&i| values[i].clone()).collect();
+        if let Some(offsets) = geno.i64_vecs.get("indptr") {
+            let mut selected = Vec::new();
+            let mut new_offsets = vec![0];
+            for &row in &idx2 {
+                selected.extend(offsets[row] as usize..offsets[row + 1] as usize);
+                new_offsets.push(selected.len() as i64);
+            }
+            for values in geno.string_vecs.values_mut() {
+                *values = subset_string_vec(values, &selected);
+            }
+            let indices = geno.i64_vecs.get_mut("indices")?;
+            *indices = selected.iter().map(|&i| indices[i]).collect();
+            geno.i64_vecs.insert("indptr".into(), new_offsets);
+            geno.i64_vecs.get_mut("shape")?[1] = idx2.len() as i64;
+            donor_vcf.n_snp_tagged.fill(selected.len() as i64);
+        } else if idx2.len() != donor_variants_len || idx2.iter().enumerate().any(|(i, &j)| i != j)
+        {
+            // Dense missing values cannot distinguish absent tags from all-missing rows.
+            donor_vcf.n_snp_tagged.clear();
         }
     }
     Some((cell_dat, donor_vcf))
+}
+
+fn read_samples(path: &str) -> Option<Vec<String>> {
+    let names = BufReader::new(File::open(path).ok()?)
+        .lines()
+        .collect::<std::io::Result<Vec<_>>>()
+        .ok()?;
+    names.iter().all(|s| valid_field(s)).then_some(names)
+}
+
+pub(super) fn valid_field(s: &str) -> bool {
+    !s.is_empty() && !s.contains(['\t', '\n', '\r', '\0'])
 }
 
 /// Read data from a cellSNP output directory.
@@ -81,47 +121,51 @@ pub fn read_cellSNP(dir_name: &str, layers: Option<&[String]>) -> Option<CellDat
         .unwrap_or_else(|| vec!["AD".to_string(), "DP".to_string()]);
     let vcf_path_gz = format!("{dir_name}/cellSNP.base.vcf.gz");
     let vcf_path_plain = format!("{dir_name}/cellSNP.base.vcf");
-    let vcf_path = if Path::new(&vcf_path_gz).exists() {
+    let vcf_path = if Path::new(&vcf_path_gz).try_exists().ok()? {
         vcf_path_gz
     } else {
         vcf_path_plain
     };
     let vcf_dat = vcf_utils::load_VCF(&vcf_path, false, false, true, None)?;
-    let parsed_layers = std::thread::scope(|scope| {
-        let handles: Vec<_> = layers
-            .into_iter()
-            .map(|layer| {
-                scope.spawn(move || {
-                    let path = format!("{dir_name}/cellSNP.tag.{layer}.mtx");
-                    Some((layer, read_matrix_market(&path)?))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok()?)
-            .collect::<Option<Vec<_>>>()
-    })?;
-    let mut cell_dat = CellData {
+    let samples = read_samples(&format!("{dir_name}/cellSNP.samples.tsv"))?;
+    let expected = (Some(vcf_dat.variants.len()), samples.len());
+    let mut parsed_layers = BTreeMap::new();
+    let load = |layer: &str| {
+        if layer.is_empty() || layer.contains(['/', '\\']) {
+            return None;
+        }
+        read_matrix_market(&format!("{dir_name}/cellSNP.tag.{layer}.mtx"), expected)
+    };
+    // Read the usual pair concurrently without starting a thread for every
+    // user-specified layer. Fall back to the caller if a worker cannot start.
+    for pair in layers.chunks(2) {
+        let first = &pair[0];
+        let (one, two) = std::thread::scope(|scope| {
+            let worker = pair.get(1).and_then(|second| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || load(second))
+                    .ok()
+            });
+            let one = load(first);
+            let two = match worker {
+                Some(handle) => handle.join().ok().flatten(),
+                None => pair.get(1).and_then(|second| load(second)),
+            };
+            (one, two)
+        });
+        parsed_layers.insert(first.clone(), one?);
+        if let Some(second) = pair.get(1) {
+            parsed_layers.insert(second.clone(), two?);
+        }
+    }
+    Some(CellData {
         variants: vcf_dat.variants,
         fixed_info: vcf_dat.fixed_info,
         contigs: vcf_dat.contigs,
         comments: vcf_dat.comments,
-        ..Default::default()
-    };
-    for (layer, matrix) in parsed_layers {
-        cell_dat.layers.insert(layer, matrix);
-    }
-    let samples_file = match File::open(format!("{dir_name}/cellSNP.samples.tsv")) {
-        Ok(file) => file,
-        Err(_) => return None,
-    };
-    let samples: Vec<String> = BufReader::new(samples_file)
-        .lines()
-        .map_while(Result::ok)
-        .collect();
-    cell_dat.samples = samples;
-    Some(cell_dat)
+        samples,
+        layers: parsed_layers,
+    })
 }
 
 /// Read data from VarTrix output.
@@ -154,16 +198,12 @@ pub fn read_vartrix(
         }
         None => CellData::default(),
     };
-    let ad = read_matrix_market(alt_mtx)?;
-    let dp = read_matrix_market(ref_mtx)?.add(&ad)?;
-    let samples_file = match File::open(cell_file) {
-        Ok(file) => file,
-        Err(_) => return None,
-    };
-    let samples: Vec<String> = BufReader::new(samples_file)
-        .lines()
-        .map_while(Result::ok)
-        .collect();
+    let samples = read_samples(cell_file)?;
+    let ad = read_matrix_market(
+        alt_mtx,
+        (vcf_file.map(|_| cell_dat.variants.len()), samples.len()),
+    )?;
+    let dp = read_matrix_market(ref_mtx, (Some(ad.nrows()), samples.len()))?.add(&ad)?;
     cell_dat.layers.insert("AD".to_string(), ad);
     cell_dat.layers.insert("DP".to_string(), dp);
     cell_dat.samples = samples;
@@ -185,10 +225,35 @@ fn format_exp(value: f64, digits: usize) -> String {
     }
 }
 
-/// Create a gzip-compressed text file.
-fn create_gz(path: &str) -> std::io::Result<GzEncoder<BufWriter<File>>> {
-    let file = BufWriter::new(File::create(path)?);
-    Ok(GzEncoder::new(file, Compression::default()))
+/// Keep existing data intact until the complete output has been written.
+pub(super) struct Output {
+    pub(super) file: tempfile::NamedTempFile,
+    path: PathBuf,
+}
+
+impl Output {
+    pub(super) fn new(path: impl AsRef<Path>) -> Option<Self> {
+        let path = path.as_ref();
+        match path.symlink_metadata() {
+            Ok(m) if m.is_file() => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return None,
+        }
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Some(Self {
+            file: tempfile::NamedTempFile::new_in(dir).ok()?,
+            path: path.to_owned(),
+        })
+    }
+
+    pub(super) fn finish(self) -> Option<()> {
+        self.file.as_file().sync_all().ok()?;
+        self.file.persist(self.path).ok()?;
+        Some(())
+    }
 }
 
 /// Write the results of donor identification into files under `out_dir`.
@@ -207,6 +272,26 @@ pub fn write_donor_id(
     let id_prob = &res.id_prob;
     let doublet_prob = &res.doublet_prob;
     let doublet_llr = &res.doublet_llr;
+    let n = cell_names.len();
+    let d = donor_names.len();
+    let pairs = d.checked_mul(d.checked_sub(1)?)? / 2;
+    if out_dir.is_empty()
+        || id_prob.dim() != (n, d)
+        || doublet_prob.dim() != (n, pairs)
+        || doublet_llr.len() != n
+        || n_vars.len() != n
+        || !cell_names.iter().chain(donor_names).all(|s| valid_field(s))
+        || !id_prob
+            .iter()
+            .chain(doublet_prob)
+            .all(|p| p.is_finite() && *p >= 0.0)
+        || !n_vars.iter().all(|v| v.is_finite() && *v >= 0.0)
+        || res.ambient_psi.as_ref().is_some_and(|p| {
+            p.dim() != (n, d) || res.psi_llratio.as_ref().is_none_or(|v| v.len() != n)
+        })
+    {
+        return None;
+    }
     let lb_doublet = res.lb_doublet;
     let theta_shapes = res.theta_shapes.to_string();
     let mut doublet_names = Vec::new();
@@ -222,17 +307,17 @@ pub fn write_donor_id(
     let mut donor_ids = Vec::new();
     for i in 0..id_prob.nrows() {
         let best_s = vireo_base::argmax(id_prob.row(i).iter().copied());
-        let best_d = vireo_base::argmax(doublet_prob.row(i).iter().copied());
         let pmax = id_prob[[i, best_s]];
-        let pdbl = if doublet_prob.ncols() > 0 {
-            doublet_prob[[i, best_d]]
+        let (pdbl, pair) = if doublet_names.is_empty() {
+            (0.0, "NA")
         } else {
-            0.0
+            let best_d = vireo_base::argmax(doublet_prob.row(i).iter().copied());
+            (doublet_prob[[i, best_d]], doublet_names[best_d].as_str())
         };
         prob_max.push(pmax);
         prob_doublet_out.push(pdbl);
         donor_singlet.push(donor_names[best_s].clone());
-        donor_doublet.push(doublet_names.get(best_d).cloned().unwrap_or_default());
+        donor_doublet.push(pair.to_owned());
         let mut donor_id = donor_names[best_s].clone();
         if pmax < 0.9 {
             donor_id = "unassigned".to_string();
@@ -240,15 +325,19 @@ pub fn write_donor_id(
         if pdbl >= 0.9 {
             donor_id = "doublet".to_string();
         }
-        if n_vars.get(i).copied().unwrap_or(0.0) < 10.0 {
+        if n_vars[i] < 10.0 {
             donor_id = "unassigned".to_string();
         }
         donor_ids.push(donor_id);
     }
-    let mut f = match File::create(format!("{out_dir}/_log.txt")) {
-        Ok(f) => f,
-        Err(_) => return None,
+    let mut outputs = Vec::new();
+    let mut stage = |name: &str| {
+        let output = Output::new(Path::new(out_dir).join(name))?;
+        let file = output.file.reopen().ok()?;
+        outputs.push(output);
+        Some(file)
     };
+    let mut f = stage("_log.txt")?;
     if writeln!(f, "logLik: {}", format_exp(lb_doublet, 3)).is_err()
         || writeln!(f, "thetas: \n{}", theta_shapes).is_err()
     {
@@ -258,10 +347,7 @@ pub fn write_donor_id(
     for id in &donor_ids {
         *counts.entry(id.clone()).or_insert(0) += 1;
     }
-    let mut f = match File::create(format!("{out_dir}/summary.tsv")) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
+    let mut f = stage("summary.tsv")?;
     if writeln!(f, "Var1\tFreq").is_err() {
         return None;
     }
@@ -270,10 +356,7 @@ pub fn write_donor_id(
             return None;
         }
     }
-    let mut f = match File::create(format!("{out_dir}/donor_ids.tsv")) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
+    let mut f = stage("donor_ids.tsv")?;
     let header = [
         "cell",
         "donor_id",
@@ -295,20 +378,20 @@ pub fn write_donor_id(
             donor_ids[i],
             format_exp(prob_max[i], 2),
             format_exp(prob_doublet_out[i], 2),
-            n_vars.get(i).copied().unwrap_or(0.0),
+            n_vars[i],
             donor_singlet[i],
             donor_doublet[i],
-            doublet_llr.get(i).copied().unwrap_or(0.0)
+            doublet_llr[i]
         )
         .is_err()
         {
             return None;
         }
     }
-    let mut f = match create_gz(&format!("{out_dir}/prob_singlet.tsv.gz")) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
+    let mut f = GzEncoder::new(
+        BufWriter::new(stage("prob_singlet.tsv.gz")?),
+        Compression::default(),
+    );
     if writeln!(
         f,
         "{}",
@@ -331,10 +414,10 @@ pub fn write_donor_id(
         }
     }
     f.finish().and_then(|mut w| w.flush()).ok()?;
-    let mut f = match create_gz(&format!("{out_dir}/prob_doublet.tsv.gz")) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
+    let mut f = GzEncoder::new(
+        BufWriter::new(stage("prob_doublet.tsv.gz")?),
+        Compression::default(),
+    );
     if writeln!(
         f,
         "{}",
@@ -352,20 +435,20 @@ pub fn write_donor_id(
         let vals: Vec<String> = (0..doublet_prob.ncols())
             .map(|j| format_exp(doublet_prob[[i, j]], 2))
             .collect();
-        if writeln!(f, "{}\t{}", cell_names[i], vals.join("\t")).is_err() {
-            return None;
-        }
+        writeln!(
+            f,
+            "{}",
+            std::iter::once(cell_names[i].as_str())
+                .chain(vals.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("\t")
+        )
+        .ok()?;
     }
     f.finish().and_then(|mut w| w.flush()).ok()?;
     if let Some(ambient) = &res.ambient_psi {
-        let llr: Vec<f64> = res
-            .psi_llratio
-            .clone()
-            .unwrap_or_else(|| vec![0.0; ambient.nrows()]);
-        let mut f = match File::create(format!("{out_dir}/prop_ambient.tsv")) {
-            Ok(f) => f,
-            Err(_) => return None,
-        };
+        let llr = res.psi_llratio.as_ref()?;
+        let mut f = stage("prop_ambient.tsv")?;
         let mut header = vec!["cell".to_string()];
         header.extend(donor_names.iter().cloned());
         header.push("logLik_ratio".to_string());
@@ -376,13 +459,13 @@ pub fn write_donor_id(
             let mut vals: Vec<String> = (0..ambient.ncols())
                 .map(|j| format!("{:.4e}", ambient[[i, j]]))
                 .collect();
-            vals.push(format!("{:.2}", llr.get(i).copied().unwrap_or(0.0)));
+            vals.push(format!("{:.2}", llr[i]));
             if writeln!(f, "{}\t{}", cell_names[i], vals.join("\t")).is_err() {
                 return None;
             }
         }
     }
-    Some(())
+    outputs.into_iter().try_for_each(Output::finish)
 }
 
 /// Generate a per-donor barcode whitelist suitable as input for
@@ -397,16 +480,22 @@ pub fn make_whitelists(donor_id_file: &str, out_prefix: &str) -> Option<()> {
         Err(_) => return None,
     };
     let mut by_donor: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (i, line) in BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .enumerate()
-    {
-        if i == 0 {
-            continue;
-        }
+    let mut lines = BufReader::new(file).lines();
+    let header = lines.next()?.ok()?;
+    if header.split('\t').take(2).ne(["cell", "donor_id"]) {
+        return None;
+    }
+    for line in lines {
+        let line = line.ok()?;
         let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 2 || cols[1] == "unassigned" || cols[1] == "doublet" {
+        if cols.len() < 2
+            || cols[0].is_empty()
+            || cols[1].is_empty()
+            || cols[1].contains(['/', '\\'])
+        {
+            return None;
+        }
+        if cols[1] == "unassigned" || cols[1] == "doublet" {
             continue;
         }
         by_donor
@@ -415,23 +504,57 @@ pub fn make_whitelists(donor_id_file: &str, out_prefix: &str) -> Option<()> {
             .push(cols[0].to_string());
     }
     for (donor, barcodes) in by_donor {
-        let mut out = match File::create(format!("{out_prefix}_{donor}.txt")) {
-            Ok(file) => file,
-            Err(_) => return None,
-        };
+        let name = format!("{out_prefix}_{donor}.txt");
+        if Path::new(&name).try_exists().ok()?
+            && same_file::is_same_file(&name, donor_id_file).ok()?
+        {
+            return None;
+        }
+        let mut out = Output::new(name)?;
         for barcode in barcodes {
             let prefix = barcode.split('-').next().unwrap_or(&barcode);
-            if writeln!(out, "{prefix}").is_err() {
+            if writeln!(out.file, "{prefix}").is_err() {
                 return None;
             }
         }
+        out.finish()?;
     }
     Some(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_exp;
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn one_donor_has_no_doublet() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = VireoWrapResult {
+            id_prob: ndarray::array![[1.0]],
+            doublet_prob: ndarray::Array2::zeros((1, 0)),
+            doublet_llr: vec![0.0],
+            ..Default::default()
+        };
+        write_donor_id(
+            dir.path().to_str().unwrap(),
+            &["A".into()],
+            &["c".into()],
+            &[20.0],
+            &res,
+        )
+        .unwrap();
+        let table = std::fs::read_to_string(dir.path().join("donor_ids.tsv")).unwrap();
+        assert_eq!(
+            table.lines().nth(1),
+            Some("c\tA\t1.00e+00\t0.00e+00\t20\tA\tNA\t0.000")
+        );
+        let mut contents = String::new();
+        flate2::read::GzDecoder::new(File::open(dir.path().join("prob_doublet.tsv.gz")).unwrap())
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "cell\nc\n");
+    }
 
     #[test]
     fn exponents_are_written_as_in_c() {
@@ -439,5 +562,76 @@ mod tests {
         assert_eq!(format_exp(6.094e-8, 2), "6.09e-08");
         assert_eq!(format_exp(-1.5e120, 3), "-1.500e+120");
         assert_eq!(format_exp(0.0, 2), "0.00e+00");
+    }
+
+    #[test]
+    fn whitelist_rejects_bad_headers_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test_A.txt");
+        let input = path.to_str().unwrap();
+        let prefix = dir.path().join("test");
+        let prefix = prefix.to_str().unwrap();
+        std::fs::write(&path, "bad header").unwrap();
+        assert!(make_whitelists(input, prefix).is_none());
+        let data = "cell\tdonor_id\nc-1\tA\n";
+        std::fs::write(&path, data).unwrap();
+        assert!(make_whitelists(input, prefix).is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), data);
+    }
+
+    #[test]
+    fn sparse_subset_rebases_indices_and_offsets() {
+        let cells = CellData {
+            variants: vec!["b".into()],
+            ..Default::default()
+        };
+        let rows = vec![
+            vec!["AD".into(), "1".into(), ".".into()],
+            vec!["AD".into(), ".".into(), "4".into()],
+        ];
+        let (info, counts) = vcf_utils::parse_sample_info(&rows, true, None).unwrap();
+        let donor = vcf_utils::VcfData {
+            samples: vec!["x".into(), "y".into()],
+            variants: vec!["a".into(), "b".into()],
+            geno_info: Some(info),
+            n_snp_tagged: counts,
+            ..Default::default()
+        };
+        let (_, mut subset) = match_donor_VCF(cells.clone(), donor).unwrap();
+        let g = subset.geno_info.as_ref().unwrap();
+        assert_eq!(g.i64_vecs["indptr"], [0, 1]);
+        assert_eq!(g.i64_vecs["indices"], [1]);
+        assert_eq!(g.string_vecs["AD"], ["4"]);
+        subset.samples.clear();
+        assert!(match_donor_VCF(cells, subset).is_none());
+    }
+
+    #[test]
+    fn invalid_results_and_failing_output_keep_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("_log.txt");
+        std::fs::write(&log, b"old").unwrap();
+        let write = |r: &VireoWrapResult| {
+            write_donor_id(
+                dir.path().to_str().unwrap(),
+                &["A".into()],
+                &["c".into()],
+                &[20.0],
+                r,
+            )
+        };
+        assert!(write(&VireoWrapResult::default()).is_none());
+        let mut res = VireoWrapResult {
+            id_prob: ndarray::array![[1.0]],
+            doublet_prob: ndarray::Array2::zeros((1, 0)),
+            doublet_llr: vec![0.0],
+            ..Default::default()
+        };
+        res.ambient_psi = Some(ndarray::Array2::zeros((0, 0)));
+        assert!(write(&res).is_none());
+        res.ambient_psi = None;
+        std::fs::create_dir(dir.path().join("summary.tsv")).unwrap();
+        assert!(write(&res).is_none());
+        assert_eq!(std::fs::read(log).unwrap(), b"old");
     }
 }
